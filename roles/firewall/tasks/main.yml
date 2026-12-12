@@ -1,0 +1,49 @@
+---
+- name: Tailscale 経由のみ許可（SSH / WebUI / ssh2incus）
+  community.general.ufw:
+    rule: allow
+    direction: in
+    interface: tailscale0
+    port: "{{ item }}"
+    proto: tcp
+  loop:
+    - "22"
+    - "{{ incus_https_address.split(':') | last }}"
+    - "{{ ssh2incus_port }}"
+
+- name: LAN からの SSH（ロックアウト防止）
+  community.general.ufw:
+    rule: allow
+    src: "{{ item }}"
+    port: "22"
+    proto: tcp
+  loop: "{{ ssh_allow_cidrs }}"
+
+- name: incusbr0 を許可（インスタンスの DHCP/DNS）
+  community.general.ufw:
+    rule: allow
+    direction: in
+    interface: incusbr0
+
+- name: incusbr0 からの転送を許可（インスタンスの外向き通信）
+  community.general.ufw:
+    rule: allow
+    route: true
+    interface_in: incusbr0
+
+- name: incusbr0 への転送を許可（戻りの通信）
+  community.general.ufw:
+    rule: allow
+    route: true
+    interface_out: incusbr0
+
+- name: 既定で送信許可
+  community.general.ufw:
+    direction: outgoing
+    policy: allow
+
+- name: 既定で受信拒否にして有効化
+  community.general.ufw:
+    state: enabled
+    direction: incoming
+    policy: deny

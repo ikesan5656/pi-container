@@ -1,0 +1,28 @@
+---
+# ===== ホスト =====
+admin_user: pi
+
+# Tailscale以外でSSHを許可する範囲（ロックアウト防止。不要なら空リスト）
+ssh_allow_cidrs:
+  - 192.168.0.0/24
+
+# 空なら Tailscale のログインは手動（sudo tailscale up）
+tailscale_authkey: "{{ lookup('env', 'TS_AUTHKEY') }}"
+
+# ===== Incus =====
+# incus-base: コンテナのみ（Pi 3B+ 等）/ incus: VMも使う（Pi 5 等）
+incus_package: incus-base
+incus_https_address: ":8443"
+incus_storage_driver: dir
+
+# ===== ssh2incus =====
+# GitHub Releases の arm64 .deb のURL。空ならスキップ
+ssh2incus_deb_url: ""
+ssh2incus_port: 2222
+
+# ===== 払い出すインスタンスの初期設定（cloud-init）=====
+instance_user: pi
+instance_ssh_keys:
+  - "ssh-ed25519 AAAA... you@pc"
+timezone: Asia/Tokyo
+locale: ja_JP.UTF-8

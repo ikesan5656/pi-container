@@ -1,0 +1,33 @@
+---
+- name: インストールスクリプトを取得
+  ansible.builtin.get_url:
+    url: https://tailscale.com/install.sh
+    dest: /tmp/tailscale-install.sh
+    mode: "0755"
+
+- name: Tailscale をインストール
+  ansible.builtin.command: sh /tmp/tailscale-install.sh
+  args:
+    creates: /usr/bin/tailscale
+
+- name: ログイン状態を確認
+  ansible.builtin.command: tailscale status --json
+  register: tailscale_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: 状態を判定
+  ansible.builtin.set_fact:
+    tailscale_running: "{{ tailscale_status.rc == 0 and (tailscale_status.stdout | from_json).BackendState == 'Running' }}"
+
+- name: 認証キーがあればログイン
+  ansible.builtin.command: tailscale up --authkey={{ tailscale_authkey }}
+  no_log: true
+  changed_when: true
+  when: not tailscale_running and tailscale_authkey | length > 0
+
+- name: 未ログインなら案内
+  ansible.builtin.debug:
+    msg: "Tailscale が未ログインです。ラズパイで sudo tailscale up を実行してください。"
+  when: not tailscale_running and tailscale_authkey | length == 0

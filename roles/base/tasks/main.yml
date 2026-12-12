@@ -1,0 +1,35 @@
+---
+- name: 鍵認証が設定済みか確認（パスワードログイン無効化の前提）
+  ansible.builtin.stat:
+    path: "/home/{{ admin_user }}/.ssh/authorized_keys"
+  register: base_authorized_keys
+
+- name: authorized_keys がなければ中止
+  ansible.builtin.assert:
+    that: base_authorized_keys.stat.exists and base_authorized_keys.stat.size > 0
+    fail_msg: >-
+      {{ admin_user }} の authorized_keys がありません。
+      このまま進めるとSSHで入れなくなるため中止します（ssh-copy-id で鍵を登録してください）。
+
+- name: 必要なパッケージ
+  ansible.builtin.apt:
+    name: [unattended-upgrades, ufw]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: セキュリティ更新を自動適用
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    mode: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+
+- name: SSH強化（drop-in。数字が小さいほど優先）
+  ansible.builtin.template:
+    src: 00-hardening.conf.j2
+    dest: /etc/ssh/sshd_config.d/00-hardening.conf
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Reload ssh

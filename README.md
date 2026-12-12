@@ -1,0 +1,87 @@
+# pi-vm
+
+Raspberry Pi を、Tailscale 経由でだけ入れる「自宅用VPS」にする Ansible 構成です。
+[Incus](https://linuxcontainers.org/incus/) の WebUI からコンテナ（対応機種では VM も）を払い出せます。
+
+母艦PCからSSHで設定を流すので、ラズパイ側に Ansible は不要です。
+
+## 構成
+
+| ロール | 内容 |
+|---|---|
+| base | セキュリティ更新の自動適用、SSH強化（鍵認証のみ・root禁止） |
+| tailscale | Tailscale のインストールとログイン |
+| incus | Zabbly リポジトリから Incus + WebUI、初期化、cloud-init 付き default プロファイル |
+| ssh2incus | インスタンスへ直接SSHで入るためのツール（任意） |
+| firewall | ufw：SSH / WebUI / ssh2incus は Tailscale 経由のみ許可 |
+
+## 前提
+
+- Raspberry Pi OS Lite (64-bit)、Debian 13 (trixie) ベース
+- Raspberry Pi Imager で、ホスト名・ユーザー・**SSH（公開鍵認証）** を設定済み
+- 母艦PCに Ansible（`pip install ansible-core`）
+
+| 機種 | `incus_package` |
+|---|---|
+| Pi 3B+ / 4（メモリ少なめ） | `incus-base`（コンテナのみ） |
+| Pi 5（8GB以上） | `incus`（VM も可） |
+
+## 使い方（母艦PC）
+
+```bash
+git clone https://github.com/<you>/pi-vm.git && cd pi-vm
+ansible-galaxy collection install -r requirements.yml
+
+cp inventory.example.yml inventory.yml
+cp group_vars/all.example.yml group_vars/all.yml
+# ↑ 2つを自分の環境に合わせて編集
+
+ansible-playbook site.yml --check --diff -K   # 変更内容の確認だけ
+ansible-playbook site.yml -K                  # 反映（-K は sudo パスワード）
+```
+
+Tailscale の認証キーを使う場合は、`TS_AUTHKEY=tskey-... ansible-playbook site.yml -K` のように環境変数で渡します（ファイルには書きません）。
+
+## 反映後に手作業でやること
+
+1. **Tailscale**：認証キーを使わなかった場合はラズパイで `sudo tailscale up` を実行します。そのあと管理画面で、このマシンの「Disable key expiry」を選びます
+2. **WebUI の証明書**：`./scripts/make-ui-cert.sh pi@<ラズパイ>` を実行し、できた `certs/incus-ui.pfx` をブラウザに読み込みます
+3. **以降の作業は Tailscale 経由で**：`inventory.yml` の `ansible_host` を Tailscale のホスト名に変えます
+
+WebUI は `https://<ラズパイのTailscale名>:8443` で開けます。
+
+## インスタンスの払い出し
+
+WebUI から作るか、ラズパイ上で次のように実行します。
+
+```bash
+incus launch images:debian/13/cloud sandbox0 -c boot.autostart=true
+```
+
+cloud-init が効くのは `/cloud` 付きのイメージだけです。ユーザー・鍵・タイムゾーンは `group_vars/all.yml` の `instance_*` で決まります。
+
+ssh2incus を入れた場合の接続方法：
+
+```bash
+ssh -p 2222 <インスタンス内ユーザー>@<インスタンス名>~<ホストのユーザー>@<ラズパイ>
+```
+
+## 注意
+
+- `ssh_allow_cidrs` は、Tailscale が動く前にロックアウトされないための保険です。Tailscale での接続を確認できたら空にしても構いません
+- ssh2incus はベータ版です。`ssh2incus_deb_url` には [Releases](https://github.com/mobydeck/ssh2incus/releases) にある arm64 の `.deb` の URL を指定します
+- SD カードは遅く、壊れやすいです。長く使うなら USB SSD から起動するのがおすすめです
+- `inventory.yml`・`group_vars/all.yml`・`certs/` は `.gitignore` 済みです。コミットしないでください
+
+## 開発（Claude Code）
+
+`.claude/` に Claude Code の設定一式（エージェント・`/issue` スキル・フック・権限）があります。
+
+- `/issue 12` で既存の Issue に着手し、`/issue` だけなら新規起票から始めます。要件定義 → 設計 → 実装 → レビュー → 動作確認 → PR 作成の順に進みます
+- Claude はラズパイに接続しません（`--check`・反映・`ssh` は権限で拒否しています）。`ansible-playbook site.yml --check --diff -K` と反映は自分で実行します
+- 手元に `ansible-lint`（`pip install ansible-lint`）、`gh`（認証済み）、`jq` を入れておきます
+- 方針と手順は [.claude/CLAUDE.md](.claude/CLAUDE.md)、設計の理由は [docs/architecture.md](docs/architecture.md) にあります
+
+## License
+
+MIT

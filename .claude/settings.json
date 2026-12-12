@@ -1,0 +1,101 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ls .github/ISSUE_TEMPLATE)",
+      "Bash(gh issue view *)",
+      "Bash(gh issue list *)",
+      "Bash(gh issue create *)",
+      "Bash(gh pr create *)",
+      "Bash(gh pr view *)",
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git switch *)",
+      "Bash(git pull *)",
+      "Bash(git fetch)",
+      "Bash(git fetch origin)",
+      "Bash(git fetch origin --prune)",
+      "Bash(git worktree list*)",
+      "Bash(git worktree add *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git push *)",
+      "Bash(ansible-galaxy collection install -r requirements.yml)",
+      "Bash(ansible-playbook site.yml --syntax-check)",
+      "Bash(ansible-lint *)",
+      "Bash(bash -n *)",
+      "Bash(shellcheck *)"
+    ],
+    "deny": [
+      "Read(**/.env)",
+      "Read(**/.env.local)",
+      "Read(**/secrets/**)",
+      "Read(**/*.pem)",
+      "Read(**/*.key)",
+      "Read(**/*.pfx)",
+      "Read(**/certs/**)",
+      "Read(./inventory.yml)",
+      "Read(./group_vars/all.yml)",
+      "Bash(ansible-playbook site.yml -K*)",
+      "Bash(ansible-playbook site.yml --check*)",
+      "Bash(ansible-playbook * -K*)",
+      "Bash(ansible-playbook * --ask-become-pass*)",
+      "Bash(ansible *)",
+      "Bash(ssh *)",
+      "Bash(scp *)",
+      "Bash(scripts/make-ui-cert.sh*)",
+      "Bash(./scripts/make-ui-cert.sh*)",
+      "Bash(bash scripts/make-ui-cert.sh*)",
+      "Bash(incus *)",
+      "Bash(tailscale *)",
+      "Bash(gh workflow run*)",
+      "Bash(gh workflow enable*)",
+      "Bash(gh run rerun*)",
+      "Bash(gh secret*)",
+      "Bash(gh variable*)",
+      "Bash(gh api *actions/secrets*)",
+      "Bash(gh api *actions/variables*)",
+      "Bash(gh api *dispatches*)",
+      "Bash(gh api *rerun*)",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f*)",
+      "Bash(git push *+*)",
+      "Bash(git add -A*)",
+      "Bash(git add --all*)",
+      "Bash(git add .)",
+      "Bash(git add . *)",
+      "Bash(git add -u*)",
+      "Bash(git add --update*)",
+      "Bash(git add :/)",
+      "Bash(git add :/ *)",
+      "Bash(git commit -a*)",
+      "Bash(git commit --all)",
+      "Bash(git commit --all *)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/check-secrets.sh"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/set-issue-session-title.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

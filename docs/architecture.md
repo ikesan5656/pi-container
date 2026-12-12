@@ -1,0 +1,73 @@
+# アーキテクチャ
+
+CLAUDE.md の「アーキテクチャ」「設計方針」の詳しい説明と、その理由をまとめる。
+
+## 全体構成
+
+```
+母艦PC（Ansible を実行）
+  │ SSH（初回は LAN、以降は Tailscale 経由）
+  ▼
+Raspberry Pi（Raspberry Pi OS Lite 64-bit / Debian 13 trixie / arm64）
+  ├─ sshd（鍵認証のみ・root 禁止・AllowUsers）
+  ├─ Tailscale（tailscale0）
+  ├─ Incus（Zabbly の stable リポジトリ）＋ WebUI（incus-ui-canonical、:8443）
+  │    └─ incusbr0 ── コンテナ／VM（cloud-init で初期ユーザー・鍵）
+  ├─ ssh2incus（任意、:2222）
+  └─ ufw（受信は既定で拒否）
+```
+
+| ロール      | 役割                                                                                  |
+| ----------- | ------------------------------------------------------------------------------------- |
+| `base`      | `authorized_keys` の確認、unattended-upgrades、sshd の drop-in による強化             |
+| `tailscale` | 公式スクリプトでのインストール、認証キーがあればログイン                              |
+| `incus`     | Zabbly の鍵（指紋確認）とリポジトリ、Incus と WebUI、preseed による初期化、cloud-init |
+| `ssh2incus` | `.deb` の取得とインストール、待ち受けポート（`ssh2incus_deb_url` が空なら飛ばす）     |
+| `firewall`  | ufw の許可ルールと有効化                                                              |
+
+ラズパイには Ansible 関連のものを入れない。設定は `site.yml` 1 本で流し、変数は `group_vars/all.example.yml`（各自は `group_vars/all.yml` にコピー）にまとめる。
+
+## 設計方針とその理由
+
+### ロールの順番（`firewall` は最後）
+
+ufw を有効にすると、許可していない受信はすべて止まる。Tailscale のインターフェース（`tailscale0`）・Incus のブリッジ（`incusbr0`）・ssh2incus のポートがそろう前に有効にすると、許可のルールが意味を持たないか、作業中の SSH が切れるおそれがある。そのため `firewall` は必ず最後に置く。
+
+### ロックアウトを防ぐ
+
+このプレイブックは SSH で流すので、SSH の設定を誤るとラズパイに入れなくなり、SD カードを取り出して直すしかなくなる。そこで次の守りを置いている。
+
+- `base` は、`admin_user` の `authorized_keys` があり空でないことを assert してから、パスワード認証を無効にする
+- sshd の設定は元の `sshd_config` を書き換えず、`sshd_config.d/00-hardening.conf` に置く（数字が小さいほど先に読まれ、先勝ちで効く）。置く前に `sshd -t` で検証する
+- `firewall` は 22・WebUI・ssh2incus を `tailscale0` でだけ許可する。Tailscale がまだ動かない段階のために、`ssh_allow_cidrs`（LAN）からの SSH も許可する（Tailscale で入れると確かめたら空にしてよい）
+
+### check モードで動く
+
+手順として `--check --diff` での確認を前提にしているため、check モードで最後まで流れる必要がある。
+
+- 状態を読むだけのコマンドは `check_mode: false` で実際に実行し、`changed_when: false` で変更扱いにしない
+- check モードでは入っていないパッケージや取得していないファイルに依存する手順（鍵の指紋の確認、`.deb` のインストールなど）は `when: not ansible_check_mode` で飛ばす
+
+### 冪等性
+
+`command` モジュールは毎回「変更あり」になるので、先に状態を読んで実行の要否を決める。
+
+- `incus storage show default` が成功すれば初期化済みとみなし、`incus admin init --preseed` を飛ばす
+- default プロファイルの今の `cloud-init.vendor-data` と `vendor-data.yml.j2` の描画結果を比べ、違うときだけ設定する
+- `tailscale status --json` の `BackendState` が `Running` なら `tailscale up` を飛ばす
+- Tailscale のインストールは `creates: /usr/bin/tailscale` で一度だけにする
+
+### 外部からの取得と秘密の値
+
+- Zabbly の署名鍵は取得後に指紋を確かめ、公式の値（assert に直書き）と一致しなければ中止する
+- Tailscale の認証キーは `TS_AUTHKEY` 環境変数からだけ読み、`tailscale up` のタスクには `no_log: true` を付ける。ファイルには書かない
+- WebUI のクライアント証明書（`certs/`）、`inventory.yml`、`group_vars/all.yml` は gitignore 対象
+
+### Incus のパッケージと cloud-init
+
+- `incus_package` は、メモリの少ない機種（Pi 3B+ / 4）では `incus-base`（コンテナのみ）、Pi 5（8GB 以上）では `incus`（VM も）を選ぶ
+- default プロファイルの cloud-init vendor-data で、インスタンスの初期ユーザー・SSH 鍵・タイムゾーン・ロケールを決める。効くのは `images:.../cloud` のイメージだけ
+
+## 移行計画
+
+現在、移行中のものはない。

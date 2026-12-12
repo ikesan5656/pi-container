@@ -1,0 +1,27 @@
+# 自分の環境の値（.example をコピーして使う）
+inventory.yml
+group_vars/all.yml
+
+# 証明書・鍵
+*.key
+*.crt
+*.pfx
+*.pem
+
+certs/
+
+# ansible-lint などのキャッシュ
+.ansible/
+
+# Claude Code の個人設定（共有しない）
+.claude/settings.local.json
+
+# 並行作業用の git worktree の置き場所（作業ごとの一時的なチェックアウト。共有しない）
+.claude/worktrees/
+
+# セッション名の受け渡しファイル（セッション固有の一時ファイル。共有しない）
+.claude/session-titles
+
+# 認証情報
+.env
+.env.local

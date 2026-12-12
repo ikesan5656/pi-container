@@ -1,0 +1,30 @@
+---
+- name: ssh2incus（URL未設定ならスキップ）
+  when: ssh2incus_deb_url | length > 0
+  block:
+    - name: パッケージを取得
+      ansible.builtin.get_url:
+        url: "{{ ssh2incus_deb_url }}"
+        dest: /tmp/ssh2incus_arm64.deb
+        mode: "0644"
+
+    - name: インストール
+      ansible.builtin.apt:
+        deb: /tmp/ssh2incus_arm64.deb
+      when: not ansible_check_mode
+
+    - name: 待ち受けポートを設定
+      ansible.builtin.lineinfile:
+        path: /etc/default/ssh2incus
+        regexp: "^ARGS="
+        line: 'ARGS="-l :{{ ssh2incus_port }}"'
+        create: true
+        mode: "0644"
+      notify: Restart ssh2incus
+
+    - name: 有効化して起動
+      ansible.builtin.systemd_service:
+        name: ssh2incus
+        enabled: true
+        state: started
+      when: not ansible_check_mode

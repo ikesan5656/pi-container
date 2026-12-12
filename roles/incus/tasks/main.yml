@@ -1,0 +1,64 @@
+---
+- name: Zabbly の署名鍵を取得
+  ansible.builtin.get_url:
+    url: https://pkgs.zabbly.com/key.asc
+    dest: /etc/apt/keyrings/zabbly.asc
+    mode: "0644"
+
+- name: 鍵の指紋を取得
+  ansible.builtin.command: gpg --show-keys --with-colons /etc/apt/keyrings/zabbly.asc
+  register: incus_zabbly_key
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: 指紋が公式の値と一致するか確認
+  ansible.builtin.assert:
+    that: "'fpr:::::::::4EFC590696CB15B87C73A3AD82CC8797C838DCFD:' in incus_zabbly_key.stdout"
+    fail_msg: Zabbly の署名鍵の指紋が一致しません。中止します。
+  when: not ansible_check_mode
+
+- name: Zabbly stable リポジトリを追加
+  ansible.builtin.template:
+    src: zabbly-incus-stable.sources.j2
+    dest: /etc/apt/sources.list.d/zabbly-incus-stable.sources
+    mode: "0644"
+
+- name: Incus と WebUI をインストール
+  ansible.builtin.apt:
+    name: ["{{ incus_package }}", incus-ui-canonical]
+    state: present
+    update_cache: true
+
+- name: 管理ユーザーを incus-admin グループに追加
+  ansible.builtin.user:
+    name: "{{ admin_user }}"
+    groups: incus-admin
+    append: true
+
+- name: 初期化済みか確認
+  ansible.builtin.command: incus storage show default
+  register: incus_storage_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: 初期化（incus admin init 相当）
+  ansible.builtin.command:
+    cmd: incus admin init --preseed
+    stdin: "{{ lookup('template', 'preseed.yml.j2') }}"
+  changed_when: true
+  when: incus_storage_check.rc != 0
+
+- name: 現在の cloud-init 設定を取得
+  ansible.builtin.command: incus profile get default cloud-init.vendor-data
+  register: incus_vendor_data
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: default プロファイルに cloud-init を設定
+  ansible.builtin.command:
+    cmd: incus profile set default cloud-init.vendor-data -
+    stdin: "{{ lookup('template', 'vendor-data.yml.j2') }}"
+  changed_when: true
+  when: incus_vendor_data.stdout | trim != lookup('template', 'vendor-data.yml.j2') | trim

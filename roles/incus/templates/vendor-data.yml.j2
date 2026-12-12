@@ -1,0 +1,14 @@
+#cloud-config
+locale: {{ locale }}
+timezone: {{ timezone }}
+ssh_pwauth: false
+disable_root: true
+users:
+  - name: {{ instance_user }}
+    groups: sudo
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys:
+{% for key in instance_ssh_keys %}
+      - "{{ key }}"
+{% endfor %}

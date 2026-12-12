@@ -1,0 +1,6 @@
+---
+all:
+  hosts:
+    pi:
+      ansible_host: raspberrypi.local   # Imagerで設定したホスト名 or IP
+      ansible_user: pi                  # Imagerで作成したユーザー
