@@ -19,7 +19,7 @@ Raspberry Pi を、Tailscale 経由でだけ入れる「自宅用VPS」にする
 
 - Raspberry Pi OS Lite (64-bit)、Debian 13 (trixie) ベース
 - Raspberry Pi Imager で、ホスト名・ユーザー・**SSH（公開鍵認証）** を設定済み
-- 母艦PCに Ansible（`pip install ansible-core`）
+- 母艦PCに Ansible（`brew install ansible`。Homebrew がなければ `pip install ansible-core`）
 
 | 機種 | `incus_package` |
 |---|---|
@@ -79,7 +79,7 @@ ssh -p 2222 <インスタンス内ユーザー>@<インスタンス名>~<ホス�
 
 - `/issue 12` で既存の Issue に着手し、`/issue` だけなら新規起票から始めます。要件定義 → 設計 → 実装 → レビュー → 動作確認 → PR 作成の順に進みます
 - Claude はラズパイに接続しません（`--check`・反映・`ssh` は権限で拒否しています）。`ansible-playbook site.yml --check --diff -K` と反映は自分で実行します
-- 手元に `ansible-lint`（`pip install ansible-lint`）、`gh`（認証済み）、`jq` を入れておきます
+- 手元に `ansible-lint`（`brew install ansible-lint`。Homebrew がなければ `pip install ansible-lint`）、`gh`（認証済み）、`jq` を入れておきます。`shellcheck`（`brew install shellcheck`）は任意で、あれば `.sh`（`scripts/`・`.claude/hooks/`）の lint にも使います
 - 方針と手順は [.claude/CLAUDE.md](.claude/CLAUDE.md)、設計の理由は [docs/architecture.md](docs/architecture.md) にあります
 
 ## License
