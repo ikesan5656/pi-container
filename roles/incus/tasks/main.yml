@@ -23,17 +23,37 @@
     dest: /etc/apt/sources.list.d/zabbly-incus-stable.sources
     mode: "0644"
 
+- name: Zabbly リポジトリのファイルの有無を確認
+  ansible.builtin.stat:
+    path: /etc/apt/sources.list.d/zabbly-incus-stable.sources
+  register: incus_repo_file
+  changed_when: false
+  check_mode: false
+
 - name: Incus と WebUI をインストール
   ansible.builtin.apt:
     name: ["{{ incus_package }}", incus-ui-canonical]
     state: present
     update_cache: true
+  when: not ansible_check_mode or incus_repo_file.stat.exists
+
+- name: incus-admin グループの有無を確認
+  ansible.builtin.getent:
+    database: group
+    key: incus-admin
+    fail_key: false
+  register: incus_admin_group
+  changed_when: false
+  check_mode: false
 
 - name: 管理ユーザーを incus-admin グループに追加
   ansible.builtin.user:
     name: "{{ admin_user }}"
     groups: incus-admin
     append: true
+  when: >-
+    not ansible_check_mode
+    or (incus_admin_group.ansible_facts.getent_group['incus-admin'] | default(none)) is not none
 
 - name: 初期化済みか確認
   ansible.builtin.command: incus storage show default
