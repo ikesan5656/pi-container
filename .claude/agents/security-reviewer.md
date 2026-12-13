@@ -11,7 +11,7 @@ model: opus
 
 1. SSH：`roles/base/templates/00-hardening.conf.j2`（パスワード無効・root 禁止・`AllowUsers`）を弱める変更、`authorized_keys` の assert を外す・弱める変更、`validate: /usr/sbin/sshd -t` を外す変更。逆に、反映するとロックアウトする変更（`AllowUsers` から管理ユーザーが外れる、鍵の確認前にパスワードを止める など）も指摘する
 2. ファイアウォール：`roles/firewall/tasks/main.yml` で、`tailscale0` 以外のインターフェースや任意の送信元にポートを開ける変更、受信の既定 `deny` を変える変更、`ssh_allow_cidrs` の既定値を広げる変更（`0.0.0.0/0` など）、`incusbr0` のルールでインスタンスからホストのサービスに届く範囲が広がる変更。新しいポートを足すときに ufw の許可も絞って足しているか。`firewall` が `site.yml` の最後にあるか
-3. Incus：`incus_https_address` の待ち受け範囲、trust 証明書の登録（`scripts/make-ui-cert.sh`。秘密鍵が `certs/` の外に出ない・コミットされないか）、インスタンスの特権化（`security.privileged`・`security.nesting`、デバイスのパススルー）、cloud-init（`vendor-data.yml.j2`）のユーザー・sudo・`ssh_pwauth`・鍵の扱い
+3. Incus：`incus_https_address` の待ち受け範囲、trust 証明書の登録（`scripts/make-ui-cert.sh`。秘密鍵が `certs/` の外に出ない・コミットされないか）、インスタンスの特権化（`security.privileged`・`security.nesting`、デバイスのパススルー）、cloud-init（`vendor-data.yml.j2`）のユーザー・sudo・鍵の扱い、sshd の drop-in（パスワード認証の無効化）と、それが読まれる前提（vendor-data・user-data に `ssh_pwauth` を書かないこと、`instances_validate.yml` の user-data・vendor-data の検証を外す・弱める変更）
 4. 秘密の値の漏れ：`TS_AUTHKEY`／`tailscale_authkey` などがファイル・既定値・ログに出ないか（使うタスクに `no_log: true` があるか、`debug` で出していないか）。`.example` やドキュメント・Issue・PR に、実際のホスト名・IP・鍵・メールアドレスなどの実値がないか
 5. 外部からの取得（サプライチェーン）：apt リポジトリと署名鍵（Zabbly の指紋の assert を外す・変える変更）、`get_url` で取るもの（HTTPS か、チェックサム・署名の確認があるか）、`tailscale.com/install.sh` のようなスクリプトの実行、`ssh2incus_deb_url` の取得元、`requirements.yml` のコレクションの追加・バージョン
 6. 権限：`become` の範囲、`incus-admin` グループ（root 相当）に加えるユーザー、ファイルの `mode`（鍵・設定ファイルが広く読めないか）、`/tmp` に置くファイルの扱い

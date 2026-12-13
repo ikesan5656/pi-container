@@ -1,26 +1,42 @@
 {# docker-user-data.yml.j2 とトップレベルのキーを重ねないこと（user-data と vendor-data はキー単位で user-data が勝つ）。このコメントは描画されない。
+   ただし packages・package_update だけは例外で、docker の user-data にも重ねて openssh-server を書いている（user-data が勝つため）。
+   /cloud のイメージには openssh-server が入っていないので、packages で入れる。sshd の drop-in は write_files（init 段階）で置かれ、
+   openssh-server の導入（final 段階）より前に置かれる。00- なので、ほかの drop-in より先に読まれる（sshd は最初の値が効く）。
+   ssh_pwauth は書かない。書くと、cloud-init（config 段階の set_passwords）が openssh-server を入れる（final 段階）より先に sshd_config を
+   1 行（PasswordAuthentication no）だけで新しく作り、あとから入る openssh-server がその既存の sshd_config を残すため、
+   Debian 標準の設定（Include /etc/ssh/sshd_config.d/*.conf 付き）が置かれず、drop-in が読まれなくなる（実機で確認）。
+   cloud-init の既定（未指定）は sshd_config に触れない（images:debian/13/cloud では、イメージ側の /etc/cloud/ に ssh_pwauth がなく、sshd_config が標準（Include あり）で drop-in が効くことを確かめた。ほかのイメージは確かめていない）。パスワード・root の拒否は drop-in だけで行う。AllowUsers は書かない。
    ロケールは write_files で /etc/locale.gen に追記して生成する。cloud-init の locale: は
    locale-gen <ロケール> を呼ぶが、Debian の locale-gen は引数を無視して /etc/locale.gen の
    コメントを外した行だけを生成するため、locale: だけでは何も生成されず失敗する。
-   上書き（append なし）にしないこと（en_US など、ほかの行が消える）。 #}
+   上書き（append なし）にしないこと（en_US など、ほかの行が消える）。
+   timezone・instance_user は先頭の assert で検証済みなので素のまま出す（to_json にすると既定値でも描画結果が変わり、default プロファイルが書き換わるため）。
+   鍵（instance_ssh_keys のパスはロールの先頭で読んで incus_ssh_keys にそろえている）は印字できる ASCII に限ってから to_json で二重引用符の文字列にする。" と \ を含まなければ従来の "..." と同じ描画になる。 #}
 #cloud-config
 locale: {{ locale }}
-{% if locale != 'C.UTF-8' %}
+package_update: true
+packages:
+  - openssh-server
 write_files:
+  - path: /etc/ssh/sshd_config.d/00-pi-container.conf
+    permissions: '0644'
+    content: {{ 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n' | to_json }}
+{% if locale != 'C.UTF-8' %}
   - path: /etc/locale.gen
     append: true
     permissions: '0644'
     content: {{ ('\n' ~ locale ~ ' UTF-8\n') | to_json }}
 {% endif %}
 timezone: {{ timezone }}
-ssh_pwauth: false
 disable_root: true
 users:
   - name: {{ instance_user }}
     groups: sudo
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
+{% if incus_ssh_keys | length > 0 %}
     ssh_authorized_keys:
-{% for key in instance_ssh_keys %}
-      - "{{ key }}"
+{% for key in incus_ssh_keys %}
+      - {{ key | to_json }}
 {% endfor %}
+{% endif %}

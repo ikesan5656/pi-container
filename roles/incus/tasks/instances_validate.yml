@@ -139,6 +139,97 @@
     label: "{{ item.name | default('(名前なし)') }}"
   when: incus_instances | default([], true) | length > 0
 
+# user-data と vendor-data は、cloud-init がトップレベルのキー単位で合わせ、user-data が勝つ（リストは置き換え）。
+# user-data に write_files があると、default プロファイルの vendor-data の write_files（sshd の drop-in とロケールの追記）が消え、
+# openssh-server だけが入って、Debian 既定（パスワード認証が有効）の sshd が開きうる。
+# 判定は、先頭の空白・空行を除いて、大文字・小文字を区別せず #cloud-config で始まる値だけを対象に、行頭の write_files キーを正規表現で探す
+# （YAML として読むと、書式の誤りで assert 自体が落ちるため）。
+# 止めきれないもの: #cloud-config 以外（#include、MIME multipart、#! のスクリプト）の中で write_files を使う書き方、
+# {write_files: ...} のようなフロー形式、YAML のアンカー・マージキー（<<）・明示キー（?）など、行頭以外でトップレベルのキーを作る書き方
+- name: user-data の write_files を確認
+  ansible.builtin.assert:
+    that:
+      - >-
+        not (item.config['cloud-init.user-data'] | string | trim | lower is match('#cloud-config'))
+        or not (item.config['cloud-init.user-data'] | string is search('(?m)^["\x27]?write_files["\x27]?[ \t]*:'))
+    fail_msg: >-
+      {{ item.name | default('(名前なし)') }}: config の cloud-init.user-data に write_files は書けません。
+      user-data が勝つため、default プロファイルの vendor-data が置く sshd の drop-in（パスワード認証の無効化）と
+      ロケールの設定が消え、パスワード認証が有効な sshd が開くおそれがあります。
+      ファイルの作成は runcmd などで行ってください。
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when:
+    - incus_instances | default([], true) | length > 0
+    - item.config is defined
+    - item.config is mapping
+    - "'cloud-init.user-data' in item.config"
+
+# user-data の ssh_pwauth も止める。書くと、cloud-init（config 段階）が openssh-server を入れる（final 段階）より先に sshd_config を
+# 1 行で作り、パッケージが標準の設定（Include /etc/ssh/sshd_config.d/*.conf）を置かなくなって、vendor-data の drop-in が読まれなくなる。
+# 判定の対象と止めきれないものは、上の write_files の確認と同じ。
+- name: user-data の ssh_pwauth を確認
+  ansible.builtin.assert:
+    that:
+      - >-
+        not (item.config['cloud-init.user-data'] | string | trim | lower is match('#cloud-config'))
+        or not (item.config['cloud-init.user-data'] | string is search('(?m)^["\x27]?ssh_pwauth["\x27]?[ \t]*:'))
+    fail_msg: >-
+      {{ item.name | default('(名前なし)') }}: config の cloud-init.user-data に ssh_pwauth は書けません。
+      cloud-init が openssh-server より先に sshd_config を 1 行だけで作り、標準の Include が入らなくなって、
+      default プロファイルの vendor-data が置く sshd の drop-in が読まれなくなります（true にするとパスワード認証も開きます）。
+      パスワード認証の無効化は vendor-data の drop-in が行うので、ssh_pwauth は書かないでください。
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when:
+    - incus_instances | default([], true) | length > 0
+    - item.config is defined
+    - item.config is mapping
+    - "'cloud-init.user-data' in item.config"
+
+# config の cloud-init.vendor-data は、default プロファイルの vendor-data を丸ごと置き換える（値の中身は見ず、キーがあれば止める）
+- name: config の cloud-init.vendor-data を確認
+  ansible.builtin.assert:
+    that: "'cloud-init.vendor-data' not in item.config"
+    fail_msg: >-
+      {{ item.name | default('(名前なし)') }}: config に cloud-init.vendor-data は書けません。
+      default プロファイルの vendor-data を丸ごと上書きし、ユーザー・SSH 鍵・sshd の drop-in（パスワード認証の無効化）・
+      ロケール・タイムゾーンの設定が消えるためです。
+      設定は group_vars の instance_* の変数で行うか、cloud-init.user-data に（write_files・ssh_pwauth 以外で）書いてください。
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when:
+    - incus_instances | default([], true) | length > 0
+    - item.config is defined
+    - item.config is mapping
+
+# user.user-data・user.vendor-data は Incus の旧形式のキーで、バージョンによっては cloud-init に同じ働きで届き、上の検証を通り抜けうる
+# （扱いは未確認なので、安全側で止める）。値の中身は見ず、キーがあれば止める
+- name: config の user.user-data・user.vendor-data を確認
+  ansible.builtin.assert:
+    that:
+      - "'user.user-data' not in item.config"
+      - "'user.vendor-data' not in item.config"
+    fail_msg: >-
+      {{ item.name | default('(名前なし)') }}: config に user.user-data・user.vendor-data は書けません。
+      Incus の旧形式のキーで、バージョンによっては cloud-init に同じ働きで届き、cloud-init.user-data・cloud-init.vendor-data の検証を
+      通り抜けて、default プロファイルの vendor-data が置く sshd の drop-in などの設定が消えるおそれがあります（扱いは未確認なので、安全側で止めます）。
+      cloud-init の設定は cloud-init.user-data に書いてください（cloud-init.vendor-data は書けません）。
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when:
+    - incus_instances | default([], true) | length > 0
+    - item.config is defined
+    - item.config is mapping
+
 - name: インスタンス名の重複を確認
   ansible.builtin.assert:
     that: (incus_instances | default([], true) | map(attribute='name') | list | unique | length) == (incus_instances | default([], true) | length)
