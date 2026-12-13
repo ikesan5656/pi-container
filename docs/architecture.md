@@ -86,6 +86,7 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 
 Claude Code（エージェント）に、ラズパイへの反映はさせず、ドライランと状態の読み取りだけをさせる。ドライラン（`--check --diff`）は sudo パスワードを要するので、パスワードの渡し方を絞ることで「反映できない」ことを守る。
 
+- **Issue 対応での位置づけ**: Issue 対応の ⑤ では、実機確認「あり」の変更をユーザーが反映し、そのあとメインがラッパーで再確認してから PR を作る。エージェントに反映させない方針は変わらない
 - **ラッパー方式**: エージェントに許すコマンドは `scripts/pi-check.sh` と `scripts/pi-status.sh` の 2 つだけにする（`.claude/settings.json` の allow）。`pi-check.sh` は `ansible-playbook site.yml --check --diff` を固定し、引数は `--start-at-task <タスク名>` だけ通す。`pi-status.sh` は固定のサブコマンド 1 つを選び、決まった読み取りコマンドを実行する。引数はコマンドに渡さない。`ansible` や `ssh` の許可パターンを緩めるより、許す範囲をスクリプトの中に閉じ込めるほうが、広がりにくい
 - **パスワードの取り出し口を絞る**: sudo パスワードは、macOS のキーチェーンに入れ、`scripts/keychain-become-pass.sh` が stdout に出す。2 つのラッパーだけが、これを `--become-password-file` に渡す（ansible-core は、実行できるファイルならスクリプトとして実行し、stdout を使う）。反映の守りは 3 段になる
   1. allow はラッパーだけで、`--check` なしの `ansible-playbook` は deny（`site.yml --check*` も、直接の実行を止めるため残す）
