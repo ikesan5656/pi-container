@@ -2,6 +2,8 @@
 {# users: は書かない。user-data と vendor-data はトップレベルのキー単位で user-data が勝つため、
    vendor-data（vendor-data.yml.j2）のユーザー作成を上書きしてしまう。
    vendor-data.yml.j2 とトップレベルのキーを重ねないこと。
+   ただし packages・package_update は重ねて、vendor-data の openssh-server をここでも入れる（user-data が勝つため）。
+   default プロファイルを使わないときは vendor-data が効かないので、openssh-server は入れない。
    write_files: も使わない（vendor-data がロケールの生成に使うため）。
    秘密の値を足さないこと（incus launch の引数に入り、出力に出うる）。
    ansible_managed は入れない（vendor-data.yml.j2 と揃えている。user-data は incus launch の
@@ -10,5 +12,8 @@ package_update: true
 packages:
   - docker.io
   - docker-compose
+{% if 'default' in (item.profiles | default(['default'])) %}
+  - openssh-server
+{% endif %}
 runcmd:
   - [sh, -c, {{ ('if id -u ' ~ (instance_user | quote) ~ ' >/dev/null 2>&1; then usermod -aG docker ' ~ (instance_user | quote) ~ '; fi') | to_json }}]

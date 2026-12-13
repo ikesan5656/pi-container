@@ -18,6 +18,131 @@
     fail_msg: locale は ja_JP.UTF-8 のような 言語_地域.UTF-8 か C.UTF-8 にしてください。
     quiet: true
 
+# timezone は /usr/share/zoneinfo の相対パスの形に限る（vendor-data にそのまま出す値になるため）
+- name: timezone の値を確認
+  ansible.builtin.assert:
+    that:
+      - timezone is defined
+      - timezone is string
+      - timezone is match('^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*\\Z')
+      - timezone not in ['localtime', 'posixrules', 'Factory', 'leapseconds', 'leap-seconds', 'SECURITY']
+    fail_msg: timezone は Asia/Tokyo のような形（英数字と _ + - を / でつないだもの）にしてください。localtime・posixrules・Factory・leapseconds・leap-seconds・SECURITY はタイムゾーンではないので使えません。
+    quiet: true
+
+# Debian 13 では UTC・Japan などの別名がシンボリックリンクなので、リンク先を見る（通常ファイルなら可。ディレクトリや壊れたリンクは不可）
+- name: タイムゾーンの実在を確認（読むだけ）
+  ansible.builtin.stat:
+    path: /usr/share/zoneinfo/{{ timezone }}
+    follow: true
+    get_checksum: false
+  register: incus_timezone_file
+  check_mode: false
+  changed_when: false
+
+- name: タイムゾーンが存在するか確認
+  ansible.builtin.assert:
+    that:
+      - incus_timezone_file.stat.exists
+      - incus_timezone_file.stat.isreg
+    fail_msg: timezone がラズパイにありません。ラズパイの /usr/share/zoneinfo にある名前（リンク先が通常ファイルのもの）にしてください。
+    quiet: true
+
+# instance_user は小文字で始まる Linux のユーザー名に限る（YAML の真偽値・null に化ける名前と root は不可）
+- name: instance_user の値を確認
+  ansible.builtin.assert:
+    that:
+      - instance_user is defined
+      - instance_user is string
+      - instance_user is match('^[a-z_][a-z0-9_-]{0,31}\\Z')
+      - instance_user not in ['y', 'n', 'yes', 'no', 'on', 'off', 'true', 'false', 'null', 'root']
+    fail_msg: >-
+      instance_user は英小文字か _ で始まり、英小文字・数字・_ ・- だけの 32 文字までにしてください。
+      root と、yes・no・true・false・null などの YAML で別の値になる名前は使えません。
+    quiet: true
+
+# instance_ssh_keys は、鍵の行か、母艦PCの公開鍵ファイルのパス（~ か / で始まる要素）の、文字列 1 つかリスト（空リストは可）
+- name: instance_ssh_keys の形を確認
+  ansible.builtin.assert:
+    that:
+      - instance_ssh_keys is defined
+      - instance_ssh_keys is string or (instance_ssh_keys is sequence and instance_ssh_keys is not mapping)
+      - instance_ssh_keys is string or instance_ssh_keys | reject('string') | list | length == 0
+    fail_msg: >-
+      instance_ssh_keys は、公開鍵の行か公開鍵ファイルのパスを、文字列 1 つか 1 要素ずつのリストで書いてください（空リストも可）。
+      辞書や、文字列以外の要素（空の値を含む）は使えません。
+    quiet: true
+
+- name: instance_ssh_keys を一覧にそろえる
+  ansible.builtin.set_fact:
+    incus_ssh_keys_src: "{{ [instance_ssh_keys] if instance_ssh_keys is string else instance_ssh_keys }}"
+  no_log: true
+
+# ~ か / で始まる要素はパス。~/ か / で始まり .pub で終わるものに限る（~ユーザー名・相対パスは不可）
+- name: 鍵ファイルのパスの形を確認
+  ansible.builtin.assert:
+    that:
+      - incus_ssh_keys_src | select('match', '^[~/]') | reject('match', '^(~/|/)[^\\x00-\\x1f\\x7f$]*\\.pub\\Z') | list | length == 0
+    fail_msg: >-
+      鍵ファイルのパスは ~/ か / で始まり .pub で終わる形にしてください（制御文字と $ は不可。~ユーザー名 は使えません）。
+      合わないパス: {{ incus_ssh_keys_src | select('match', '^[~/]') | reject('match', '^(~/|/)[^\\x00-\\x1f\\x7f$]*\\.pub\\Z') | list | join(', ') }}
+    quiet: true
+
+- name: 鍵ファイルの有無を確認
+  ansible.builtin.assert:
+    that:
+      - incus_ssh_keys_src | select('match', '^[~/]') | map('expanduser') | reject('file') | list | length == 0
+    fail_msg: >-
+      母艦PCに公開鍵ファイルがありません: {{ incus_ssh_keys_src | select('match', '^[~/]') | map('expanduser') | reject('file') | list | join(', ') }}
+    quiet: true
+
+# ファイルは 1 行ずつ鍵として読む（空行と # の行は除く）。鍵の中身が出ないよう no_log
+- name: 鍵ファイルを読む
+  ansible.builtin.set_fact:
+    incus_ssh_keys_read: >-
+      {%- set ns = namespace(lines=[], empty=[]) -%}
+      {%- for k in incus_ssh_keys_src -%}
+      {%- if k is match('^[~/]') -%}
+      {%- set got = lookup('ansible.builtin.file', k | expanduser).splitlines() | map('trim') | reject('equalto', '') | reject('match', '#') | list -%}
+      {%- set ns.lines = ns.lines + got -%}
+      {%- if got | length == 0 -%}{%- set ns.empty = ns.empty + [k] -%}{%- endif -%}
+      {%- else -%}
+      {%- set ns.lines = ns.lines + [k] -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {{ {'lines': ns.lines, 'empty_files': ns.empty} }}
+  no_log: true
+
+- name: 鍵ファイルが空でないか確認
+  ansible.builtin.assert:
+    that:
+      - incus_ssh_keys_read.empty_files | length == 0
+    fail_msg: "鍵が 1 つも書かれていない公開鍵ファイルがあります: {{ incus_ssh_keys_read.empty_files | join(', ') }}"
+    quiet: true
+
+- name: incus_ssh_keys を決める
+  ansible.builtin.set_fact:
+    incus_ssh_keys: "{{ incus_ssh_keys_read['lines'] }}"
+  no_log: true
+
+- name: 秘密鍵が混ざっていないか確認
+  ansible.builtin.assert:
+    that:
+      - incus_ssh_keys | select('search', 'PRIVATE KEY|PuTTY-User-Key-File') | list | length == 0
+    fail_msg: 秘密鍵の中身が含まれています。公開鍵（.pub）を指定してください（中身は表示しません）。
+    quiet: true
+
+# 鍵の行は公開鍵 1 行ずつ（options 付きの行は不可）
+- name: instance_ssh_keys の値を確認
+  ansible.builtin.assert:
+    that:
+      - incus_ssh_keys | reject('match', '^[\\x20-\\x7e]*\\Z') | list | length == 0
+      - incus_ssh_keys | reject('match', '^(ssh|ecdsa|sk)-\\S+ \\S+( .*)?\\Z') | list | length == 0
+    fail_msg: >-
+      公開鍵の各行は ssh-・ecdsa-・sk- で始まる「種類 鍵 コメント」の形で、ASCII の印字できる文字だけ（日本語・絵文字・タブ・改行は不可）で、options 付きの行は使えません（鍵は表示しません）。
+      ファイルを読むときは ~/ か / で始まる .pub のパスにしてください。
+      読めない文字を含むファイルや BOM 付きのファイルでも、ここで止まります。
+    quiet: true
+
 # 作るインスタンスの書き間違いは、Incus の導入より前に止める
 - name: 作るインスタンスの一覧を検証
   ansible.builtin.import_tasks: instances_validate.yml
@@ -115,21 +240,19 @@
 - name: default プロファイルの cloud-init を書き換える予定（check モード）
   ansible.builtin.debug:
     msg: >-
-      default プロファイルの cloud-init.vendor-data を現在の設定から書き換えます。
-      既存のインスタンスがあるときは、
-      Incus は default を使う既存のインスタンスの cloud-init の instance-id を作り直すので、
-      既存のインスタンスも次の再起動（ラズパイの再起動を含む）で初回扱いになり、
-      ユーザー・SSH 鍵・sudo の付け直しと SSH のホスト鍵の作り直しが起きます。
-      反映後は、ラズパイで incus exec <名前> -- ssh-keygen -lf /etc/ssh/ssh_host_<種類>_key.pub を実行し、
-      警告に出た鍵の種類（ED25519・ECDSA・RSA）のホスト鍵の指紋を確かめ、
-      中で消した鍵と sudo の NOPASSWD が戻っていないか見てください。
-      詳細は README の「既存には反映しません」。
+      default プロファイルの cloud-init.vendor-data を書き換えます。
+      効くのは新しく作るインスタンスだけです。
+      既存のインスタンスは再起動しても初回扱いになりません
+      （Incus の volatile.cloud-init.instance-id は変わりますが、
+      images:debian/13/cloud では cloud-init の instance-id はインスタンス名のためです。
+      ほかのイメージは確かめていません）。
+      既存に反映したいときはインスタンスの中で直してください（README の「既存には反映しません」）。
   changed_when: true
   when:
     - ansible_check_mode
     - incus_vendor_data.stdout | trim != lookup('template', 'vendor-data.yml.j2') | trim
 
-# 注意: 書き換えると既存のインスタンスの instance-id も変わり、次の再起動で cloud-init が初回扱いになる
+# 書き換えても既存のインスタンスには効かない（新しく作るインスタンスだけ。理由は docs/architecture.md）
 - name: default プロファイルに cloud-init を設定
   ansible.builtin.command:
     cmd: incus profile set default cloud-init.vendor-data -
