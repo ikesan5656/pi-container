@@ -1,7 +1,7 @@
 # pi-vm
 
 Raspberry Pi を、Tailscale 経由でだけ入れる「自宅用VPS」にする Ansible 構成です。
-[Incus](https://linuxcontainers.org/incus/) の WebUI からコンテナ（対応機種では VM も）を払い出せます。
+[Incus](https://linuxcontainers.org/incus/) でコンテナ（対応機種では VM も）を払い出せます。`incus_package` を `incus` にすると WebUI も入り、WebUI から払い出せます。
 
 母艦PCからSSHで設定を流すので、ラズパイ側に Ansible は不要です。
 
@@ -11,9 +11,9 @@ Raspberry Pi を、Tailscale 経由でだけ入れる「自宅用VPS」にする
 |---|---|
 | base | セキュリティ更新の自動適用、SSH強化（鍵認証のみ・root禁止）、sudo のパスワード必須化（NOPASSWD を外す） |
 | tailscale | Tailscale のインストールとログイン |
-| incus | Zabbly リポジトリから Incus + WebUI、初期化、cloud-init 付き default プロファイル |
+| incus | Zabbly リポジトリから Incus（`incus_package` が `incus` のときは WebUI も）、初期化、cloud-init 付き default プロファイル |
 | ssh2incus | インスタンスへ直接SSHで入るためのツール（任意） |
-| firewall | ufw：SSH / WebUI / ssh2incus は Tailscale 経由のみ許可 |
+| firewall | ufw：SSH / Incus（API・WebUI、:8443）/ ssh2incus は Tailscale 経由のみ許可 |
 
 ## 前提
 
@@ -21,10 +21,12 @@ Raspberry Pi を、Tailscale 経由でだけ入れる「自宅用VPS」にする
 - Raspberry Pi Imager で、ホスト名・ユーザー・**SSH（公開鍵認証）** を設定済み
 - 母艦PCに Ansible（`brew install ansible`。Homebrew がなければ `pip install ansible-core`）
 
-| 機種 | `incus_package` |
-|---|---|
-| Pi 3B+ / 4（メモリ少なめ） | `incus-base`（コンテナのみ） |
-| Pi 5（8GB以上） | `incus`（VM も可） |
+| 機種 | `incus_package` | WebUI |
+|---|---|---|
+| Pi 3B+ / 4（メモリ少なめ） | `incus-base`（コンテナのみ） | 入らない |
+| Pi 5（8GB以上） | `incus`（VM も可） | 入る |
+
+WebUI（`incus-ui-canonical`）は `incus` 本体に依存するため、`incus` のときだけ入れます。WebUI を使うなら `incus` を選んでください（`incus`＋WebUI にすると、VM 用の qemu などを含め `incus-base` だけの場合より約 650 MB 増えます）。`incus_package` は `incus-base`・`incus` 以外だとプレイブックが止まります。すでに反映済みのラズパイで `incus-base` に変えても、以前の反映で入った `incus`・`incus-ui-canonical` は消えず、そのまま残ります（プレイブックはパッケージを消しません）。
 
 ## 使い方（母艦PC）
 
@@ -66,14 +68,14 @@ scripts/pi-status.sh ufw             # 状態の読み取り（サブコマン�
 ## 反映後に手作業でやること
 
 1. **Tailscale**：認証キーを使わなかった場合はラズパイで `sudo tailscale up` を実行します。そのあと管理画面で、このマシンの「Disable key expiry」を選びます
-2. **WebUI の証明書**：母艦PCで `./scripts/make-ui-cert.sh pi@<ラズパイ>` を実行し、できた `certs/incus-ui.pfx` をブラウザに読み込みます（詳細は下）
+2. **クライアント証明書（WebUI・API 用）**（WebUI は `incus` のとき）：母艦PCで `./scripts/make-ui-cert.sh pi@<ラズパイ>` を実行し、できた `certs/incus-ui.pfx` をブラウザに読み込みます（詳細は下）
 3. **以降の作業は Tailscale 経由で**：`inventory.yml` の `ansible_host` を Tailscale のホスト名に変えます
 
-WebUI は `https://<ラズパイのTailscale名>:8443` で開けます。
+`incus` のとき、WebUI は `https://<ラズパイのTailscale名>:8443` で開けます。`incus-base` では WebUI は入りませんが、Incus の API は `incus_https_address`（:8443）で待ち受け、ufw も `tailscale0` からの 8443 を許可します。`make-ui-cert.sh` で登録した証明書は、母艦PCからの `incus remote add` などにも使えます。
 
-### WebUI の証明書
+### クライアント証明書（WebUI・API 用）
 
-スクリプトは `certs/` に証明書（`incus-ui.crt`）・秘密鍵（`incus-ui.key`）・ブラウザ用の `incus-ui.pfx` を作り、証明書をラズパイの Incus に登録します。ラズパイへは ssh 1 回で送ります（接続先が `-` で始まると中止します）。
+WebUI は `incus` のときだけ使えます。証明書の作成・登録は、どちらの場合も同じ手順です。`incus-base` では WebUI は使えませんが、証明書は API（`incus remote add` など）用として同じように登録できます。スクリプトは `certs/` に証明書（`incus-ui.crt`）・秘密鍵（`incus-ui.key`）・ブラウザ用の `incus-ui.pfx` を作り、証明書をラズパイの Incus に登録します。ラズパイへは ssh 1 回で送ります（接続先が `-` で始まると中止します）。
 
 - **パスワード**：`.pfx` を守るためのもので、作成時に確認入力のため 2 回聞かれ、ブラウザや macOS に読み込むときにも聞かれます。控えておき、空にしないでください
 - **読み込み方**：macOS は `.pfx` をダブルクリックしてログインキーチェーンに入れます（Safari・Chrome が使います）。Firefox は 設定 → プライバシーとセキュリティ → 証明書を表示 → あなたの証明書 → インポート
@@ -85,7 +87,7 @@ WebUI は `https://<ラズパイのTailscale名>:8443` で開けます。
 
 ## インスタンスの払い出し
 
-WebUI から作るか、ラズパイ上で次のように実行します。
+WebUI（`incus` のとき）か、ラズパイ上の `incus` コマンドで作ります。たとえば次のように実行します。
 
 ```bash
 incus launch images:debian/13/cloud sandbox0 -c boot.autostart=true

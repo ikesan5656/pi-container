@@ -1,6 +1,6 @@
 # pi-container
 
-Raspberry Pi（Raspberry Pi OS Lite 64-bit、Debian 13 trixie、arm64）を、Tailscale 経由でだけ入れる「自宅用VPS」にする Ansible 構成。Incus と WebUI を入れ、コンテナ（Pi 5 では VM も）を払い出せるようにする。母艦PCから SSH で流すので、ラズパイ側に Ansible 関連は何も入れない。
+Raspberry Pi（Raspberry Pi OS Lite 64-bit、Debian 13 trixie、arm64）を、Tailscale 経由でだけ入れる「自宅用VPS」にする Ansible 構成。Incus を入れ（WebUI は `incus_package` が `incus` のときだけ）、コンテナ（Pi 5 では VM も）を払い出せるようにする。母艦PCから SSH で流すので、ラズパイ側に Ansible 関連は何も入れない。
 
 ## Language Preference
 
@@ -117,7 +117,7 @@ Issue 対応を含むすべての作業で、計画（Issue 対応では①要�
 - 入口は `site.yml`。ロールを `base` → `tailscale` → `incus` → `ssh2incus` → `firewall` の順に適用する
 - `roles/<名前>/{tasks,handlers,templates}/`。ロールに `defaults/` は置かない
 - `group_vars/all.example.yml`: すべての変数の定義と既定値（日本語のコメント付き）
-- `scripts/make-ui-cert.sh <user@host>`: 母艦PCで実行し、WebUI 用のクライアント証明書を `certs/` に作り、ラズパイで `incus config trust add-certificate` で登録する
+- `scripts/make-ui-cert.sh <user@host>`: 母艦PCで実行し、WebUI・API 用のクライアント証明書を `certs/` に作り、ラズパイで `incus config trust add-certificate` で登録する
 - `scripts/pi-check.sh`・`scripts/pi-status.sh`・`scripts/keychain-become-pass.sh`（共通処理は `scripts/lib/pi-common.sh`）: エージェントが実機を確認するためのラッパー。`pi-check.sh` は `--check --diff` 固定のドライラン、`pi-status.sh` は固定の読み取りコマンドを 1 つ実行する。`keychain-become-pass.sh` は sudo パスワードをキーチェーンから取り出して stdout に出すだけで、2 つのラッパーが `--become-password-file` に渡す（直接は実行しない）
 
 設計の詳しい説明、各方針の理由は `docs/architecture.md` にある。設計に関わる変更をするときは先に読むこと。
@@ -129,7 +129,7 @@ Issue 対応を含むすべての作業で、計画（Issue 対応では①要�
 - **ロックアウトを防ぐ**: `base` は、`admin_user` の `authorized_keys` が空でないことを assert してから、パスワードを無効にして `AllowUsers` を設定する sshd の drop-in（`sshd_config.d/00-hardening.conf`、`sshd -t` で検証）を置く。`firewall` は 22・WebUI・ssh2incus を `tailscale0` でだけ許可し、LAN からの予備として `ssh_allow_cidrs` からの SSH を許可する。さらに、`base` は sshd の設定を置く前に接続ユーザーが `admin_user` と一致するかを、`firewall` は ufw を有効にする前に、接続先ポートが 22 で、かつ接続元 IP が IPv4 の `ssh_allow_cidrs` に入るか、接続先 IP が `tailscale0` のアドレスと一致する（Tailscale 経由）かを確かめ、外れていれば中止する（ほかの IPv6 や接続元が取れないときも中止）（`ssh_lockout_check: false` で飛ばせる）。SSH・ファイアウォールの挙動を変えるときは、これらの守りを保つ
 - **check モードで動く**: `--check --diff` が手順の前提なので、状態を読むだけのコマンドは `check_mode: false` ＋ `changed_when: false` にし、check モードでは存在しないもの（入れたパッケージ・取得した `.deb`）に依存する手順は `when: not ansible_check_mode` で守る
 - **`command` は状態を見てから実行する（冪等性）**: `incus storage show default` で `incus admin init --preseed` の要否を決める／default プロファイルの今の `cloud-init.vendor-data` と `vendor-data.yml.j2` の描画結果を比べてから設定する／`tailscale status --json` の `BackendState` で `tailscale up` の要否を決める／Tailscale のインストールは `/usr/bin/tailscale` の有無で判定する
-- **`incus` ロール**: 署名鍵を取得して指紋（assert に直書き）を確かめ、一致したときだけ鍵を置いて Zabbly の apt リポジトリを足し、`incus_package`（`incus-base` はコンテナのみ、`incus` は VM も）と `incus-ui-canonical` を入れる。default プロファイルの cloud-init vendor-data（`instance_*` の値でユーザー・SSH 鍵・タイムゾーン・ロケール）が効くのは `images:.../cloud` のイメージだけ
+- **`incus` ロール**: 署名鍵を取得して指紋（assert に直書き）を確かめ、一致したときだけ鍵を置いて Zabbly の apt リポジトリを足し、`incus_package`（`incus-base` はコンテナのみ、`incus` は VM も）を入れ、`incus` のときだけ `incus-ui-canonical` も入れる（WebUI は `incus` 本体に依存するため）。default プロファイルの cloud-init vendor-data（`instance_*` の値でユーザー・SSH 鍵・タイムゾーン・ロケール）が効くのは `images:.../cloud` のイメージだけ
 - **`ssh2incus` ロール**: `ssh2incus_deb_url` が空なら丸ごと飛ばす
 - **ラズパイ本体に Docker を入れない**: iptables を自分で書き、ufw を通らずにポートが届くため。コンテナは Incus のインスタンスの中で動かす（理由は `docs/architecture.md`）
 - **sudo はパスワード必須**: `base` が、`/etc/sudoers.d/` の `admin_user` の NOPASSWD の行だけを消す（行だけを消し、ほかのユーザーの行と `/etc/sudoers` 本体は書き換えない）。外す前に、パスワードの状態・`sudo` グループ・`-K` のパスワード（su で確認）を確かめ、本体やグループ指定など自動で直すと危ない NOPASSWD があれば中止する。外したあとに、root で `sudo -n -l -U <admin_user>` の出力に `NOPASSWD`・`!authenticate`・`exempt_group` が残っていないことと、`admin_user` として実際に `sudo -k -n true` を試してパスワードを求められることも確かめる。変数での切り替えはなく、反映は初回から `-K` が必須。下の「秘密の値はファイルに書かない」の `NOPASSWD` にしない方針と同じ向き

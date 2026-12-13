@@ -5,6 +5,6 @@
   roles:
     - base        # 自動更新・SSH強化
     - tailscale   # 外からの入口
-    - incus       # コンテナ/VM と WebUI
+    - incus       # コンテナ/VM（incus のときは WebUI も）
     - ssh2incus   # インスタンスへ直接SSH
     - firewall    # 最後に ufw を有効化

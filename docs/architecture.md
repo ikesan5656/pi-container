@@ -11,7 +11,7 @@ CLAUDE.md の「アーキテクチャ」「設計方針」の詳しい説明と�
 Raspberry Pi（Raspberry Pi OS Lite 64-bit / Debian 13 trixie / arm64）
   ├─ sshd（鍵認証のみ・root 禁止・AllowUsers）
   ├─ Tailscale（tailscale0）
-  ├─ Incus（Zabbly の stable リポジトリ）＋ WebUI（incus-ui-canonical、:8443）
+  ├─ Incus（Zabbly の stable リポジトリ）＋ WebUI（`incus` のときだけ incus-ui-canonical。API は :8443）
   │    └─ incusbr0 ── コンテナ／VM（cloud-init で初期ユーザー・鍵）
   ├─ ssh2incus（任意、:2222）
   └─ ufw（受信は既定で拒否）
@@ -21,7 +21,7 @@ Raspberry Pi（Raspberry Pi OS Lite 64-bit / Debian 13 trixie / arm64）
 | ----------- | ------------------------------------------------------------------------------------- |
 | `base`      | `authorized_keys` の確認、sudo の NOPASSWD を外す、unattended-upgrades、sshd の drop-in による強化 |
 | `tailscale` | 公式スクリプトでのインストール、認証キーがあればログイン                              |
-| `incus`     | Zabbly の鍵（指紋確認のうえで配置）とリポジトリ、Incus と WebUI、preseed による初期化、cloud-init |
+| `incus`     | Zabbly の鍵（指紋確認のうえで配置）とリポジトリ、Incus（`incus` のときは WebUI も）、preseed による初期化、cloud-init |
 | `ssh2incus` | `.deb` の取得とインストール、待ち受けポート（`ssh2incus_deb_url` が空なら飛ばす）     |
 | `firewall`  | ufw の許可ルールと有効化                                                              |
 
@@ -39,7 +39,7 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 
 - `base` は、`admin_user` の `authorized_keys` があり空でないことを assert してから、パスワード認証を無効にする
 - sshd の設定は元の `sshd_config` を書き換えず、`sshd_config.d/00-hardening.conf` に置く（数字が小さいほど先に読まれ、先勝ちで効く）。置く前に `sshd -t` で検証する
-- `firewall` は 22・WebUI・ssh2incus を `tailscale0` でだけ許可する。Tailscale がまだ動かない段階のために、`ssh_allow_cidrs`（LAN）からの SSH も許可する（Tailscale で入れると確かめたら空にしてよい）
+- `firewall` は 22・Incus（API・WebUI、:8443）・ssh2incus を `tailscale0` でだけ許可する。Tailscale がまだ動かない段階のために、`ssh_allow_cidrs`（LAN）からの SSH も許可する（Tailscale で入れると確かめたら空にしてよい）
 - 反映の前に、次の確認で、締め出される接続を中止する。`ssh_lockout_check: false` で飛ばせる。既定は `true` で、タスク側で `| default(true) | bool` と読むため、既存の `group_vars/all.yml` に書き足さなくても確認される
   - `base`（sshd の設定を置く前）: 接続しているユーザーが `admin_user` と一致するか。違うと `AllowUsers` で自分が入れなくなる
   - `firewall`（ufw を有効にする前）: 接続先ポートが 22 か（ufw が SSH に許可するのは 22 番だけ）。かつ、接続元 IP が `ssh_allow_cidrs` に入るか、`SSH_CONNECTION` の接続先 IP がラズパイの `tailscale0` のアドレス（プレイの最初に集めたファクト）と一致するか（Tailscale 経由）。外れると、有効にした時点で SSH が切れる
@@ -93,11 +93,15 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 
 - Zabbly の署名鍵は、`uri` で読むだけで取得（ファイルには置かない）→ `gpg --show-keys --with-colons` に stdin で渡して指紋を取得 → 公式の値（assert に直書き）と一致しなければ中止 → 一致したときだけ `copy`（`content`）で `/etc/apt/keyrings/zabbly.asc` に置く、の順にする。指紋の確認は check モードでも実行し、すり替わった鍵がディスクに残らない。置くのは中身が変わったときだけで、`--diff` に差分が出る。`get_url` を使わないのは、check モードでは HEAD で取るため本文が空になり、既存の鍵と一致せず毎回変更扱いになるため。ssh2incus の `.deb` は `get_url` のまま（`ssh2incus_deb_url` が空なら飛ばす）
 - Tailscale の認証キーは `TS_AUTHKEY` 環境変数からだけ読み、`tailscale up` のタスクには `no_log: true` を付ける。ファイルには書かない
-- WebUI のクライアント証明書（`certs/`）、`inventory.yml`、`group_vars/all.yml` は gitignore 対象
+- クライアント証明書（`certs/`）、`inventory.yml`、`group_vars/all.yml` は gitignore 対象
 
 ### Incus のパッケージと cloud-init
 
 - `incus_package` は、メモリの少ない機種（Pi 3B+ / 4）では `incus-base`（コンテナのみ）、Pi 5（8GB 以上）では `incus`（VM も）を選ぶ
+- WebUI（`incus-ui-canonical`）は `incus_package` が `incus` のときだけ入れる。Zabbly の `incus-ui-canonical` は `Depends: incus` で、`incus-base` を選んでも WebUI を入れると `incus`（qemu 同梱などで、`incus-base` より約 650 MB 増える）が入ってしまうため（Zabbly stable trixie arm64 1:7.7 で、`--no-install-recommends` のとき `incus-base` だけは 63 件約 326 MB、`incus-base`＋`incus-ui-canonical` は 120 件約 976 MB）。`incus_package` は `incus-base`・`incus` 以外だと assert で止まる
+  - 案 A（`incus` のときだけ WebUI）を選んだ理由: 変数を増やさずに済む。常に `incus` を入れると、メモリや容量の少ない機種で容量が増え、#2 の狙い（Recommends を入れず容量と書き込みを抑える）に反する。WebUI の静的ファイルだけを展開する方法は、dpkg の依存を迂回するので採らない
+  - `incus_https_address` と、ufw の WebUI ポート（8443、`tailscale0` だけ）の許可は、`incus-base` でもそのまま。WebUI がなくても API は `core.https_address` で待ち受け、`scripts/make-ui-cert.sh` で登録した証明書で、母艦PCから `incus remote add` などが使える。`incus_https_address` を空にするのは避ける（`firewall` がポートを取り出せず失敗するおそれがある）
+  - 反映済みのラズパイで `incus-base` に変えても、以前の反映で入った `incus`・`incus-ui-canonical` は消さない（プレイブックはパッケージを消さない）
 - Incus と WebUI は、おすすめパッケージ（Recommends）を入れずに入れる（`install_recommends: false`）。Recommends の大半は VM の画面・音声・動画向け（ffmpeg 系、GStreamer のプラグイン、Mesa のドライバ、フォント、PulseAudio など）で、自宅 VPS として使う範囲では要らず、入れると SD カードへの書き込みと容量が増える（書き込み量が多いと、SD カードや電源が弱い機種では反映が途中で止まりパッケージが壊れうる）。コンテナ・VM に要るもの（attr・squashfs-tools・dnsmasq-base・nftables・apparmor・fuse3 など）は必須の依存（Depends）で入る
   - Recommends でだけ入るものは、今のところ明示して足していない。理由は、Pi OS Lite にもとからある（openssh-client・dbus・procps・systemd-timesyncd・gpg など）、先に動く `base` ロールの ufw が入れる（iptables）、使わない機能のもの（sshfs。`incus file mount` 用）のどれかだから。要るものが見つかったら、apt の `name` に明示して足す
 - default プロファイルの cloud-init vendor-data で、インスタンスの初期ユーザー・SSH 鍵・タイムゾーン・ロケールを決める。効くのは `images:.../cloud` のイメージだけ

@@ -1,4 +1,13 @@
 ---
+# incus_package は incus-base か incus に限る
+- name: incus_package の値を確認
+  ansible.builtin.assert:
+    that:
+      - incus_package is defined
+      - incus_package in ['incus-base', 'incus']
+    fail_msg: incus_package は incus-base（コンテナのみ・WebUI なし）か incus（VM も・WebUI あり）にしてください。
+    quiet: true
+
 # 鍵は get_url で置かず、読んで指紋を確かめてから配置する（check モードの get_url は毎回 changed になるため。理由は docs/architecture.md）
 - name: Zabbly の署名鍵を取得（読むだけ）
   ansible.builtin.uri:
@@ -40,10 +49,11 @@
   changed_when: false
   check_mode: false
 
+# incus-ui-canonical は incus 本体に依存するため、WebUI は incus のときだけ入れる
 # おすすめパッケージは入れない（理由は docs/architecture.md）
-- name: Incus と WebUI をインストール
+- name: Incus をインストール（incus のときは WebUI も）
   ansible.builtin.apt:
-    name: ["{{ incus_package }}", incus-ui-canonical]
+    name: "{{ [incus_package] + (['incus-ui-canonical'] if incus_package == 'incus' else []) }}"
     state: present
     update_cache: true
     install_recommends: false
