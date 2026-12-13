@@ -23,6 +23,28 @@ incus_package: incus-base
 incus_https_address: ":8443"
 incus_storage_driver: dir
 
+# プレイブックで作るインスタンス（既定は空 = 作らない）。一覧にあって、まだないものだけを作る
+# 既にあるものは作り直さず、設定も変えず、起動もしない。一覧から消しても削除しない
+# 初回の反映は空のまま流し、ufw が有効になってから足すのがおすすめ
+# 項目（name 以外は任意。ここにない項目を書くと中止する）
+#   name:      インスタンス名（必須。英字で始まり、英数字とハイフン、63 文字以内、末尾はハイフン以外）
+#   image:     既定 images:debian/13/cloud（images.linuxcontainers.org から取得。/cloud 以外は cloud-init が効かない）
+#   type:      container（既定）か virtual-machine（incus_package: incus が必要）
+#   cpu:       limits.cpu（config の limits.cpu と同時には書けない）
+#   memory:    limits.memory 例 "1GiB"。単位付きの文字列で書く（引用符なしの数値はバイト数になる）（config の limits.memory と同時には書けない）
+#   autostart: boot.autostart。既定 true（config の boot.autostart と同時には書けない。省くと config の値を使う）
+#   profiles:  プロファイルの一覧。既定 [default]。指定すると default は自動では付かない
+#              （ルートディスク・NIC・cloud-init の設定が付かない）。要るなら default も並べる
+#   config:    その他の設定の辞書。値は文字列か数値（空にしない）で、真偽値は "true" のように引用符で囲む
+# 注意: config に秘密の値（environment.*・cloud-init.user-data など）を書かない（失敗したときや -v を付けたときは、引数（config を含む）が出力に出る）
+#       security.privileged・raw.lxc・raw.apparmor・security.nesting などは隔離を弱めるので慎重に
+incus_instances: []
+#  - name: sandbox0
+#    cpu: 2
+#    memory: "1GiB"
+#    config:
+#      security.nesting: "true"
+
 # ===== ssh2incus =====
 # GitHub Releases の arm64 .deb のURL。空ならスキップ
 ssh2incus_deb_url: ""

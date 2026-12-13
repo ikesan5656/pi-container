@@ -1,0 +1,63 @@
+---
+# incus_instances にあって、まだないインスタンスだけを作る（既存には触れない）
+# Incus 未導入の初回ドライランでは incus list が失敗するので、既存を空とみなして全件を「作る予定」にする
+- name: 既存のインスタンスを確認
+  ansible.builtin.command:
+    argv: [incus, list, --format, csv, --columns, n]
+  register: incus_instances_list
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when: incus_instances | default([], true) | length > 0
+
+- name: インスタンスの一覧を取得できたか確認
+  ansible.builtin.assert:
+    that: ansible_check_mode or incus_instances_list.rc == 0
+    fail_msg: "incus list に失敗しました: {{ incus_instances_list.stderr | default('') }}"
+    quiet: true
+  when: incus_instances | default([], true) | length > 0
+
+- name: 既存のインスタンス名を整理
+  ansible.builtin.set_fact:
+    incus_instances_existing: "{{ incus_instances_list.stdout_lines | map('trim') | select | list if incus_instances_list.rc == 0 else [] }}"
+  when: incus_instances | default([], true) | length > 0
+
+- name: 作るインスタンスを決める
+  ansible.builtin.set_fact:
+    incus_instances_to_create: "{{ incus_instances | default([], true) | rejectattr('name', 'in', incus_instances_existing) | list }}"
+  when: incus_instances | default([], true) | length > 0
+
+# check モードでは command が skipping になるため、作る予定を changed として見せる
+- name: 作る予定のインスタンス（check モード）
+  ansible.builtin.debug:
+    msg: "{{ item.name }} を作成・起動します"
+  loop: "{{ incus_instances_to_create | default([]) }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true
+  when:
+    - incus_instances | default([], true) | length > 0
+    - ansible_check_mode
+
+# no_log は付けない（失敗の原因が見えなくなるため）。config に秘密の値を書かないこと
+- name: インスタンスを作成して起動
+  ansible.builtin.command:
+    argv: >-
+      {{ ['incus', 'launch']
+      + (['--vm'] if item.type | default('container') == 'virtual-machine' else [])
+      + (item.profiles | default(['default']) | map('regex_replace', '^', '--profile=') | list)
+      + (['--config=limits.cpu=' ~ item.cpu] if item.cpu is defined else [])
+      + (['--config=limits.memory=' ~ item.memory] if item.memory is defined else [])
+      + (['--config=boot.autostart=' ~ ('true' if item.autostart | default(true) else 'false')]
+      if item.autostart is defined or 'boot.autostart' not in item.config | default({}) else [])
+      + (item.config | default({}) | list | map('regex_replace', '^', '--config=')
+      | zip(item.config | default({}) | dict2items | map(attribute='value') | map('string'))
+      | map('join', '=') | list)
+      + ['--', item.image | default('images:debian/13/cloud'), item.name] }}
+  loop: "{{ incus_instances_to_create | default([]) }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true
+  when:
+    - incus_instances | default([], true) | length > 0
+    - not ansible_check_mode

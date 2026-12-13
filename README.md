@@ -95,6 +95,40 @@ incus launch images:debian/13/cloud sandbox0 -c boot.autostart=true
 
 cloud-init が効くのは `/cloud` 付きのイメージだけです。ユーザー・鍵・タイムゾーンは `group_vars/all.yml` の `instance_*` で決まります。
 
+### 変数で作る
+
+`group_vars/all.yml` の `incus_instances` に書いたコンテナ（VM）を、プレイブックで作って起動します。一覧にあって、まだないものだけを `incus launch` で作ります。
+
+```yaml
+incus_instances:
+  - name: sandbox0
+  - name: dev1
+    cpu: 2
+    memory: "2GiB"
+    config:
+      limits.processes: "500"
+```
+
+| 項目        | 必須 | 内容・既定値                                                                 |
+| ----------- | ---- | ---------------------------------------------------------------------------- |
+| `name`      | 必須 | インスタンス名。英字で始まり、英数字とハイフンだけ（末尾のハイフン不可、63 文字まで）。重複不可 |
+| `image`     | 任意 | 空でない文字列。既定 `images:debian/13/cloud`                                |
+| `type`      | 任意 | `container`（既定）か `virtual-machine`。VM は `incus_package: incus` のときだけ |
+| `cpu`       | 任意 | `limits.cpu`。文字列か数値（真偽値は不可）                                   |
+| `memory`    | 任意 | `limits.memory`。文字列か数値（真偽値は不可）。引用符なしの数値はバイト数として扱われるので、`"1GiB"` のように単位付きの文字列で書く |
+| `autostart` | 任意 | 真偽値。既定 `true`（`boot.autostart`）。省いて `config` に `boot.autostart` があればそれを使う |
+| `profiles`  | 任意 | 空でない文字列の一覧。既定 `[default]`。指定すると default は自動では付かない。default の設定（ルートディスク・ネットワーク・cloud-init）が要るなら default も並べる |
+| `config`    | 任意 | Incus の config キーと値の辞書。値は文字列か数値（空（null）は不可）        |
+
+- **書き間違いは作る前に中止します**：知らない項目、名前の規則違反、名前の重複、VM と `incus-base` の組み合わせなどは、Incus のパッケージを入れる前に止まります。`config` の値に引用符なしの `true`・`false` は書けません（`"true"` と書く）。`cpu`・`memory`・`autostart` を書いたときは、`config` に同じキー（`limits.cpu`・`limits.memory`・`boot.autostart`）を重ねて書けません
+- **既存には反映しません**：すでにあるインスタンスは作り直さず、設定も変えず、止まっていても起動しません。一覧から消しても削除しません。変えたい・消したいときは `incus` コマンドか WebUI で行います
+- **権限を広げる config キーに注意**：`security.privileged`・`raw.lxc`・`raw.apparmor`・`security.syscalls.intercept.*` は、コンテナの隔離を外し、ホスト（ラズパイ）の権限に近づけます。`security.nesting`（コンテナの中で Docker を動かすときなどに使う）も隔離を弱めます。必要なインスタンスだけに、理由をわかったうえで書いてください
+- **`config` に秘密の値を書かない**：`environment.*`・`cloud-init.user-data` のパスワードや鍵などは書かないでください。`incus launch` が失敗したときや `-v` を付けたときは、引数（`config` を含む）が出力に出ます（`group_vars/all.yml` にも平文で残ります）
+- **取得元と時間**：イメージは images.linuxcontainers.org から取得します（HTTPS と simplestreams の sha256 で確かめますが、GPG 署名は確かめません）。初回は取得に時間がかかります。`images:` 以外のリモートは、先に手で `incus remote add` してください
+- **cloud-init**：`/cloud` でないイメージでは、`instance_*` のユーザー・鍵・タイムゾーンが効きません。なお、cloud-init で作られるユーザーは、既存の vendor-data の設定で NOPASSWD の sudo を持ちます（`profiles` に default を含むとき（既定）は、変数で作ったコンテナも同じです）
+- **初回は一覧を空で反映するのがおすすめ**：`incus_instances` は空のまま反映し、ufw が有効になってから足して、もう一度反映してください。作成が失敗すると `firewall` まで進まず、ufw が無効のまま残るためです。失敗したときは直して流し直せば、残りのインスタンスと以降のロールが適用されます。プロファイルやイメージが見つからないときは、事前には確かめず `incus launch` の失敗で止まります。作れた分は残ります
+- **ドライラン**：`--check --diff` では、作る予定のインスタンスが「作成・起動します」と changed で出ます。2 回目以降は、作成が changed になりません
+
 ssh2incus を入れた場合の接続方法：
 
 ```bash

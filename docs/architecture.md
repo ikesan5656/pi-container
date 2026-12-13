@@ -21,7 +21,7 @@ Raspberry Pi（Raspberry Pi OS Lite 64-bit / Debian 13 trixie / arm64）
 | ----------- | ------------------------------------------------------------------------------------- |
 | `base`      | `authorized_keys` の確認、sudo の NOPASSWD を外す、unattended-upgrades、sshd の drop-in による強化 |
 | `tailscale` | 公式スクリプトでのインストール、認証キーがあればログイン                              |
-| `incus`     | Zabbly の鍵（指紋確認のうえで配置）とリポジトリ、Incus（`incus` のときは WebUI も）、preseed による初期化、cloud-init |
+| `incus`     | Zabbly の鍵（指紋確認のうえで配置）とリポジトリ、Incus（`incus` のときは WebUI も）、preseed による初期化、cloud-init、変数に書いたインスタンスの作成 |
 | `ssh2incus` | `.deb` の取得とインストール、待ち受けポート（`ssh2incus_deb_url` が空なら飛ばす）     |
 | `firewall`  | ufw の許可ルールと有効化                                                              |
 
@@ -79,6 +79,7 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 
 - 状態を読むだけのコマンドは `check_mode: false` で実際に実行し、`changed_when: false` で変更扱いにしない
 - check モードでは入っていないパッケージや取得していないファイルに依存する手順（`.deb` のインストールなど）は `when: not ansible_check_mode` で飛ばす
+- インスタンスの一覧を取る `incus list` は、Incus が未導入の初回ドライランでは失敗するので、既存を空とみなして全件を「作る予定」にする。check モードでは `command` が skipping になるため、作る予定は check モードだけ動く `debug`（`changed_when: true`）で changed として出す
 
 ### 冪等性
 
@@ -86,12 +87,14 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 
 - `incus storage show default` が成功すれば初期化済みとみなし、`incus admin init --preseed` を飛ばす
 - default プロファイルの今の `cloud-init.vendor-data` と `vendor-data.yml.j2` の描画結果を比べ、違うときだけ設定する
+- `incus list --format csv --columns n` を 1 回実行して既存のインスタンス名（VM も含む。default プロジェクト）を取り、`incus_instances` のうちまだないものだけを `incus launch` で作る
 - `tailscale status --json` の `BackendState` が `Running` なら `tailscale up` を飛ばす
 - Tailscale は `/usr/bin/tailscale` があれば、インストールスクリプトの取得とインストールの両方を飛ばす（`/tmp` は再起動で消えるため、取得物の有無では判定しない。`creates: /usr/bin/tailscale` は保険で残す）
 
 ### 外部からの取得と秘密の値
 
 - Zabbly の署名鍵は、`uri` で読むだけで取得（ファイルには置かない）→ `gpg --show-keys --with-colons` に stdin で渡して指紋を取得 → 公式の値（assert に直書き）と一致しなければ中止 → 一致したときだけ `copy`（`content`）で `/etc/apt/keyrings/zabbly.asc` に置く、の順にする。指紋の確認は check モードでも実行し、すり替わった鍵がディスクに残らない。置くのは中身が変わったときだけで、`--diff` に差分が出る。`get_url` を使わないのは、check モードでは HEAD で取るため本文が空になり、既存の鍵と一致せず毎回変更扱いになるため。ssh2incus の `.deb` は `get_url` のまま（`ssh2incus_deb_url` が空なら飛ばす）
+- 変数で作るインスタンスのイメージ（既定 `images:debian/13/cloud`）は、Incus の組み込みの既定リモート images.linuxcontainers.org（simplestreams）から取得する。HTTPS と simplestreams の sha256 で確かめるが、GPG 署名は確かめない。この取得元を受け入れている（`images:` 以外のリモートは手で足す）
 - Tailscale の認証キーは `TS_AUTHKEY` 環境変数からだけ読み、`tailscale up` のタスクには `no_log: true` を付ける。ファイルには書かない
 - クライアント証明書（`certs/`）、`inventory.yml`、`group_vars/all.yml` は gitignore 対象
 
@@ -105,6 +108,20 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - Incus と WebUI は、おすすめパッケージ（Recommends）を入れずに入れる（`install_recommends: false`）。Recommends の大半は VM の画面・音声・動画向け（ffmpeg 系、GStreamer のプラグイン、Mesa のドライバ、フォント、PulseAudio など）で、自宅 VPS として使う範囲では要らず、入れると SD カードへの書き込みと容量が増える（書き込み量が多いと、SD カードや電源が弱い機種では反映が途中で止まりパッケージが壊れうる）。コンテナ・VM に要るもの（attr・squashfs-tools・dnsmasq-base・nftables・apparmor・fuse3 など）は必須の依存（Depends）で入る
   - Recommends でだけ入るものは、今のところ明示して足していない。理由は、Pi OS Lite にもとからある（openssh-client・dbus・procps・systemd-timesyncd・gpg など）、先に動く `base` ロールの ufw が入れる（iptables）、使わない機能のもの（sshfs。`incus file mount` 用）のどれかだから。要るものが見つかったら、apt の `name` に明示して足す
 - default プロファイルの cloud-init vendor-data で、インスタンスの初期ユーザー・SSH 鍵・タイムゾーン・ロケールを決める。効くのは `images:.../cloud` のイメージだけ
+
+### 変数で作るインスタンス
+
+`incus_instances`（既定は空）に書いたインスタンスを、`incus` ロールの末尾で作る。
+
+- **モジュールを使わない**: `community.general` に Incus のインスタンスを作るモジュールはない（`incus` 接続プラグインだけ）。`lxd_container` は、`state: started` で止まった既存を起動し、`config` の差を既存にも反映するので、「既存に触れない」に反する。イメージの指定も server・protocol・alias に分ける必要がある。そのため `incus launch` を `command` で呼び、新しいコレクションは足さない
+- **`incus` ロールに入れ、順番を変えない**: Incus・default プロファイル・cloud-init の設定が済んだ後でないと作れない。新しいロールにしても `site.yml` の順番に依存が増えるだけなので、ロールの末尾に `import_tasks` で置く。作成は `firewall` より前に行うが、SSH・ufw・Tailscale の設定は変えないのでロックアウトには関係しない。ufw の送信の既定は allow で、初回は ufw が無効、有効化後も `incusbr0` の許可が先に入るため、イメージの取得・DHCP には影響しない
+- **入力の検証をロールの先頭に置く**: 書き間違い（知らない項目、名前の規則違反、引用符なしの真偽値、`config` と専用の項目の重なりなど）は、Zabbly の鍵の取得やパッケージの導入より前に assert で止める。作る途中で止まって、中途半端に作られたまま `firewall` に進めなくなるのを避けるため。assert は check モードでも実行される。`incus_instances` は既存の `all.yml` にないことがあるので、`default([], true)` で読む
+- **既存に反映しない**: 作り直す・設定を変える・起動する・一覧から消して削除する、のどれもしない。データを失う操作をプレイブックの再実行で起こさないため。変えたいときは `incus` コマンドか WebUI で行う
+- **重なりを中止する**: `cpu`・`memory`・`autostart` と、`config` の `limits.cpu`・`limits.memory`・`boot.autostart` の両方があると、どちらが効くかがわかりにくい。専用の項目を明示していて `config` にも同じキーがあれば中止する（`autostart` を省いたときは `config` の `boot.autostart` を使い、既定の true を足さない）
+- **真偽値を受け付けない**: YAML の `true` は文字列化されると `"True"` になり、Incus が受け付けない。`config` の値の引用符なしの真偽値は中止し、`"true"` と書くよう案内する（`autostart` は専用の項目の中で `true`・`false` に変換する）
+- **`no_log` は付けない**: 付けると `incus launch` のエラーが見えなくなる。代わりに、`loop_control.label` は名前だけにし、`config` に秘密の値を書かないよう README と example に明記する（失敗したときや `-v` を付けたときは、引数が出力に出る）
+- **`--` を挟む**: `incus launch` の引数は、位置引数（イメージ・名前）の前に `--` を置く。`image` が `-` で始まってもオプションとして読まれないようにするため
+- cloud-init で作られるユーザーが NOPASSWD の sudo を持つのは、既存の `vendor-data.yml.j2` の挙動で、`profiles` に default を含むとき（既定）は、変数で作ったインスタンスにも同じ設定が入る。これはインスタンスの中の `instance_user` の話で、ホストの `admin_user` の sudo の方針（「sudo をパスワード必須にする」）とは別
 
 ### ラズパイ本体に Docker を入れない
 
