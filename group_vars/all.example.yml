@@ -17,7 +17,8 @@ ssh_lockout_check: true
 tailscale_authkey: "{{ lookup('env', 'TS_AUTHKEY') }}"
 
 # ===== Incus =====
-# incus-base: コンテナのみ（Pi 3B+ 等）/ incus: VMも使う（Pi 5 等）
+# incus-base: コンテナのみ・WebUI なし（Pi 3B+/4 等）
+# incus: VM も使える・WebUI あり（Pi 5 等。WebUI の incus-ui-canonical は incus 本体に依存するため）
 incus_package: incus-base
 incus_https_address: ":8443"
 incus_storage_driver: dir
