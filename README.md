@@ -99,8 +99,231 @@ ssh2incus を入れた場合の接続方法：
 ssh -p 2222 <インスタンス内ユーザー>@<インスタンス名>~<ホストのユーザー>@<ラズパイ>
 ```
 
+## ラズパイ本体の Docker を外す（1 回だけ・手作業）
+
+プレイブックの外でラズパイ本体に入れた Docker を外す手順です。プレイブックには Docker を入れませんし、外すタスクも置きません。外す理由は次のとおりです。
+
+- Docker は iptables（trixie では nftables の `ip filter`／`ip nat` テーブル）に自分でルールを書くので、公開したポートが ufw を通らずに届きます
+- FORWARD の既定を DROP にし、`br_netfilter` を読み込むので、Incus の通信を止めるおそれがあります（実機では未確認）
+- `docker` グループは root 相当です
+
+各手順は「確かめる → 消す」の順です。確認の結果がおかしければ、そこで止まってください。`<admin_user>` は自分の値に読み替えます。古いコンテナ・イメージ・ボリュームは消えます。コンテナが要るときは、Incus のインスタンスの中で Docker を動かしてください。コマンドはラズパイ上で実行します。
+
+### 0. 外す前の記録
+
+```bash
+sudo ufw status verbose > ~/before-ufw.txt
+incus list > ~/before-incus.txt
+systemctl is-enabled ufw
+```
+
+`ufw` が `enabled` でなければ止まります（再起動のあとに ufw が戻らないため）。
+
+### 1. 確認
+
+```bash
+sudo docker ps
+sudo docker ps -a
+sudo docker images
+sudo docker volume ls
+sudo cat /etc/docker/daemon.json 2>/dev/null
+systemctl --user status docker 2>/dev/null
+ls -d ~/.local/share/docker ~/.config/systemd/user/docker.service 2>/dev/null
+dpkg -l | grep -i -E 'docker|containerd|runc'
+```
+
+- `docker ps` に running が 1 件でもあれば止まります。先に止めるか、外すのをやめます
+- `ps -a`・`images`・`volume ls` で消えるものを見ます。要るデータは先に退避します
+- `daemon.json` に `data-root` があれば、その場所も手順 4 で消します（消す前の確認が手順 4 にあります）
+- rootless の Docker があるとき（`systemctl --user` の結果や `ls` に何か出たとき）は、先に `dockerd-rootless-setuptool.sh uninstall` を実行します。パッケージを消すとこのスクリプトもなくなります。このスクリプトはデータを消さないので、続けて次の片付けも、パッケージを消す前（手順 3 の前）に行います
+- `~/.docker/config.json` と `/root/.docker/config.json` の認証情報の確認は、消す前に手順 4 で行います
+
+rootless の Docker があったときの片付けです（`rootlesskit` は `docker-ce-rootless-extras` に入っているので、パッケージを消す前に行います）。
+
+```bash
+dockerd-rootless-setuptool.sh uninstall
+ls ~/.local/share/docker
+rm -rf ~/.local/share/docker
+systemctl --user daemon-reload
+loginctl show-user <admin_user> -p Linger
+```
+
+- `ls` で中身が Docker のものだけであることを確かめてから消します。消せないファイルがあれば（サブ UID 所有のものなど）、`rootlesskit rm -rf ~/.local/share/docker` が要る場合があります
+- `Linger=yes` で、Docker のほかに使っていなければ、`sudo loginctl disable-linger <admin_user>` で戻します。ほかのユーザーサービスが使っているかもしれないときは、残して止まります
+
+### 2. 停止
+
+```bash
+sudo systemctl disable --now docker.socket docker.service containerd.service
+systemctl is-active docker docker.socket containerd
+findmnt -rn -o TARGET | grep -E '/var/lib/(docker|containerd)'
+```
+
+Docker が書いた iptables のルールは、手順 7 で再起動するまで残ります。socket も止めます（止めないと、ソケットへのアクセスで起き直ります）。`is-active` がすべて `inactive` で、`findmnt` が空であることを確かめます。マウントされたままのものは消しません。
+
+### 3. パッケージ
+
+```bash
+sudo apt-get -s purge docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras docker-model-plugin
+```
+
+上の 7 つは、Docker 公式リポジトリで入れた場合の例です。実際には、手順 1 の `dpkg -l` に出た名前だけを渡します（入っていない名前を渡すと `E: Unable to locate package` で、`-s` ごと失敗します。Debian 標準の `docker.io`・`docker-compose`・`containerd`・`runc` で入れた環境もありえます）。出力の `Purg` が、手順 1 の `dpkg -l` に出たものだけであることを確かめます。Incus・ufw・iptables などが出たら止まります。問題なければ、同じ引数で実行します。
+
+```bash
+sudo apt purge <手順 1 の dpkg -l に出たパッケージ名>
+```
+
+任意の手順です。使われなくなった依存を片付けるときは、先に候補を見ます（pigz・slirp4netns・git など）。要るものは `sudo apt-mark manual <パッケージ>` で残してから実行します。迷ったら飛ばして構いません。
+
+```bash
+sudo apt-get -s autoremove --purge
+sudo apt autoremove --purge
+```
+
+### 4. データと設定
+
+消す直前に、もう一度中身と大きさを確かめます。
+
+```bash
+sudo du -sh /var/lib/docker /var/lib/containerd 2>/dev/null
+sudo rm -rf /var/lib/docker /var/lib/containerd
+```
+
+手順 1 で `daemon.json` に `data-root` が見つかったときは、そこを消す前に次を確かめます。1 つでも当てはまらなければ止まります。USB SSD のマウントポイントや、Incus のストレージの親を指していると、Incus のデータまで消えるためです。
+
+```bash
+sudo ls <data-root>
+incus storage list
+incus storage show <プール名>
+findmnt -R <data-root>
+```
+
+- `ls` の中身が Docker のもの（`overlay2`・`containers`・`image`・`volumes`・`buildkit` など）だけであること
+- `incus storage list` に出たすべてのプール（`incus storage show <プール名>`）の `source` と `/var/lib/incus` が、`<data-root>` の配下にも、その親にもないこと
+- `findmnt -R <data-root>` が空であること。`<data-root>` がマウントポイントそのものなら、止まります
+
+すべて満たしたら、`sudo rm -rf <data-root>` で消します。続けて設定を消します。ただし、その前に認証情報を控えます。`~/.docker`・`/root/.docker` の `config.json` には、レジストリの認証情報が残っていることがあります。値（`auth`）は画面に出さず、レジストリ名と `credsStore`／`credHelpers` の有無だけを見ます。
+
+```bash
+jq -r '(.auths // {} | keys[]), (.credsStore // empty), (.credHelpers // {} | keys[])' ~/.docker/config.json
+sudo jq -r '(.auths // {} | keys[]), (.credsStore // empty), (.credHelpers // {} | keys[])' /root/.docker/config.json
+```
+
+`jq` がなければ、`grep -o '"[^"]*": *{' <config.json>` のようにキーだけを見ます。`"credsStore": "pass"` のような文字列の値は拾えないので、`grep -o '"creds\(Store\|Helpers\)"' <config.json>` も一緒に実行します（値は出ません。`cat` は使いません）。ファイルを消してもトークンは失効しません。使っていたトークンは、レジストリ側（Docker Hub の Personal access tokens など）で失効させます。credential helper を使っていたら、その保存先からも消します。
+
+```bash
+sudo rm -rf /etc/docker /etc/containerd /etc/systemd/system/docker.service.d /etc/systemd/system/containerd.service.d
+sudo systemctl daemon-reload
+rm -rf ~/.docker
+sudo rm -rf /root/.docker
+```
+
+`/run/docker*`・`/run/containerd` は tmpfs なので、再起動で消えます。`/etc/subuid`・`/etc/subgid` は Incus も使うので触りません。
+
+### 5. apt のリポジトリと署名鍵
+
+場所を実機で確かめてから消します。
+
+```bash
+grep -rl 'download.docker.com' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null
+grep -rhoiE 'signed-by[=:] *[^] ]+' <上のファイル>
+grep -rl '<鍵のパス>' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null
+ls /etc/apt/preferences /etc/apt/preferences.d/ /etc/apt/trusted.gpg.d/ 2>/dev/null | grep -i docker
+gpg --no-default-keyring --keyring /etc/apt/trusted.gpg --list-keys 2>/dev/null | grep -i docker
+```
+
+- 1 つ目で、リポジトリのファイル（`docker.list` か、deb822 形式の `docker.sources`）が分かります
+- 2 つ目で、鍵のパス（`/etc/apt/keyrings/docker.asc`・`docker.gpg`、`/usr/share/keyrings/docker-archive-keyring.gpg` など）が分かります。出力には `signed-by=` も含まれるので、パスの部分だけを使います
+- 3 つ目で、Docker のファイルだけがその鍵を使っていることを確かめます。ほかでも使っていれば、鍵は残します
+- 4 つ目で、ピン留め（`/etc/apt/preferences`・`/etc/apt/preferences.d/`）や、古い構成の `/etc/apt/trusted.gpg.d/docker*` があれば、一緒に消します（`/etc/apt/preferences` は Docker の記述だけを消し、ファイルごと消さないでください）
+- 5 つ目で、昔の `apt-key add` で入れた Docker の鍵が見つかったときは、`sudo gpg --no-default-keyring --keyring /etc/apt/trusted.gpg --delete-keys <指紋>` で Docker の鍵だけを消します（`/etc/apt/trusted.gpg` のファイルは消しません）
+
+```bash
+sudo rm <リポジトリのファイル> <鍵> <あればピン留めのファイルと trusted.gpg.d のファイル>
+sudo apt update
+```
+
+`apt update` がエラーなく終わり、`download.docker.com` が出なければ完了です。
+
+### 6. グループ
+
+```bash
+getent group docker
+sudo gpasswd -d <admin_user> docker
+```
+
+グループ自体は消しません。`getent group docker` で、ほかのメンバーが残っていないかを確かめます。いれば、Docker を入れ直したときにその人が root 相当に戻るので、同じく `gpasswd -d` で外すか判断します。効くのは、手順 7 の再起動のあと（次のログイン）からです。
+
+### 7. 再起動の前の確認と再起動
+
+```bash
+dpkg -l iptables-persistent netfilter-persistent 2>/dev/null | grep ^ii
+ls /etc/iptables/rules.v4 /etc/iptables/rules.v6 2>/dev/null
+systemctl is-enabled nftables 2>/dev/null
+sudo grep -i docker /etc/nftables.conf /etc/iptables/rules.v4 /etc/iptables/rules.v6 2>/dev/null
+```
+
+次のどれかに当たれば、止まって中身を見て決めます。
+
+- `iptables-persistent` か `netfilter-persistent` が `ii` で出る
+- `/etc/iptables/rules.v4`・`rules.v6` が存在する（保存したルールは、再起動しても残ります。ufw・Tailscale のルールも混ざりうるので、Docker の行を消せばよいとは限りません）
+- `systemctl is-enabled nftables` が `enabled`。`/etc/nftables.conf` は Debian では常にあり、既定は `flush ruleset` で始まるので、有効だと起動の順番しだいで ufw のルールが消えます（Docker とは別の、前からある危険です）。`/etc/nftables.conf` の `flush ruleset` の有無と docker の文字列を見て決めます。`disabled` なら問題ありません
+
+再起動の前に、次を確かめます。
+
+```bash
+systemctl is-enabled ssh tailscaled
+tailscale status
+sudo ufw status | head -1
+systemctl is-enabled ufw
+```
+
+- `ssh`・`tailscaled` がどちらも `enabled`
+- `tailscale status` がログイン済みで、母艦PCが見える
+- `ufw` が `Status: active`、`systemctl is-enabled ufw` が `enabled`
+- 母艦PCから Tailscale 経由で新しい SSH セッションを開けること（再起動の前の経路確認）
+
+どれかが外れたら再起動しません。`ssh_allow_cidrs` が空の構成では、再起動のあとに Tailscale が戻らないと入れなくなります。
+
+そのうえで、ユーザーが再起動します。再起動のあとは、Tailscale 経由で入り直します。
+
+```bash
+sudo systemctl reboot
+```
+
+### 8. 外したあとの確認
+
+```bash
+dpkg -l | grep -i -E 'docker|containerd|runc'
+id <admin_user>
+for t in filter nat; do sudo iptables -t $t -S; sudo ip6tables -t $t -S; done | grep -i docker
+sudo nft list ruleset | grep -i docker
+ip -br link | grep -E 'docker0|br-[0-9a-f]{12}'
+sudo ufw status verbose | diff ~/before-ufw.txt -
+incus list
+incus exec <名前> -- getent hosts deb.debian.org
+incus exec <名前> -- apt-get update
+```
+
+- `dpkg` が空であること
+- `id` に `docker` がなく、`incus-admin` のほかに root 相当のグループ（`lxd`・`disk`・`shadow` など）がないこと。`sudo` は、sudo がパスワードを求める設定なら残ってよい（パスワードなしで sudo できる設定なら root 相当になる。#8 を参照）
+- `iptables`・`ip6tables`・`nft` の出力と、`ip -br link` の出力が空であること（trixie の iptables は nft 版なので両方を見ます。`update-alternatives --display iptables` が legacy なら、上の for ループを `iptables-legacy`・`ip6tables-legacy` でも同じように実行します）
+- `ufw` の差分がないこと
+- `incus list` が `~/before-incus.txt` と、インスタンスの名前と種別が同じであること。`boot.autostart` のないものは再起動で止まっていてよく、IP は変わることがあります
+- 起動しているインスタンスで、外へ名前解決と `apt-get update`（Debian のイメージのとき）ができること。止まっていれば、先に `incus start <名前>` します
+
+参考として、次も見ます。
+
+```bash
+lsmod | grep br_netfilter
+sysctl net.ipv4.ip_forward
+```
+
+`br_netfilter` は通常は出ません。出ても、Docker が原因かどうかは `lsmod` の `Used by` などで見ます。`ip_forward` は 1 のままです（Incus がブリッジ作成時に有効にします）。Tailscale を exit node やサブネットルーターに使っているときは、`/etc/sysctl.d/` に設定があるかも確かめてください。
+
 ## 注意
 
+- `admin_user` は `incus-admin` グループに入り、root 相当です（Incus のデーモンに全権でアクセスでき、特権コンテナやホストのディレクトリのマウントで root を取れます）。ラズパイ上で `incus` を sudo なしで使うことと、`scripts/make-ui-cert.sh` が sudo なしで trust を登録することのために残しています。詳しくは [docs/architecture.md](docs/architecture.md) を参照してください。`admin_user` の SSH 鍵や、`admin_user` で動くプロセスを奪われると、sudo パスワードなしで root を取られます（sudo をパスワード必須にしても、この経路は塞がりません）
 - `ssh_allow_cidrs` は、Tailscale が動く前にロックアウトされないための保険です。Tailscale での接続を確認できたら空にしても構いません
 - 反映の前に、締め出されないかを 3 つ確かめ、危ないときは中止します。メッセージに直し方が出ます。確認は既定で有効なので、既存の `group_vars/all.yml` に何も足さなくて構いません
   - 接続しているユーザーが `admin_user` と違う（`base`）: `group_vars/all.yml` の `admin_user` か、`inventory.yml` の `ansible_user`（`~/.ssh/config` の `User` でも可）を合わせます
