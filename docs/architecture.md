@@ -78,6 +78,8 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 ### Incus のパッケージと cloud-init
 
 - `incus_package` は、メモリの少ない機種（Pi 3B+ / 4）では `incus-base`（コンテナのみ）、Pi 5（8GB 以上）では `incus`（VM も）を選ぶ
+- Incus と WebUI は、おすすめパッケージ（Recommends）を入れずに入れる（`install_recommends: false`）。Recommends の大半は VM の画面・音声・動画向け（ffmpeg 系、GStreamer のプラグイン、Mesa のドライバ、フォント、PulseAudio など）で、自宅 VPS として使う範囲では要らず、入れると SD カードへの書き込みと容量が増える（書き込み量が多いと、SD カードや電源が弱い機種では反映が途中で止まりパッケージが壊れうる）。コンテナ・VM に要るもの（attr・squashfs-tools・dnsmasq-base・nftables・apparmor・fuse3 など）は必須の依存（Depends）で入る
+  - Recommends でだけ入るものは、今のところ明示して足していない。理由は、Pi OS Lite にもとからある（openssh-client・dbus・procps・systemd-timesyncd・gpg など）、先に動く `base` ロールの ufw が入れる（iptables）、使わない機能のもの（sshfs。`incus file mount` 用）のどれかだから。要るものが見つかったら、apt の `name` に明示して足す
 - default プロファイルの cloud-init vendor-data で、インスタンスの初期ユーザー・SSH 鍵・タイムゾーン・ロケールを決める。効くのは `images:.../cloud` のイメージだけ
 
 ### エージェントによる実機の確認

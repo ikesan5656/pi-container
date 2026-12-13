@@ -30,11 +30,13 @@
   changed_when: false
   check_mode: false
 
+# おすすめパッケージは入れない（理由は docs/architecture.md）
 - name: Incus と WebUI をインストール
   ansible.builtin.apt:
     name: ["{{ incus_package }}", incus-ui-canonical]
     state: present
     update_cache: true
+    install_recommends: false
   when: not ansible_check_mode or incus_repo_file.stat.exists
 
 - name: incus-admin グループの有無を確認
