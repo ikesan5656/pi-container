@@ -131,6 +131,7 @@ Issue 対応を含むすべての作業で、計画（Issue 対応では①要�
 - **`command` は状態を見てから実行する（冪等性）**: `incus storage show default` で `incus admin init --preseed` の要否を決める／default プロファイルの今の `cloud-init.vendor-data` と `vendor-data.yml.j2` の描画結果を比べてから設定する／`tailscale status --json` の `BackendState` で `tailscale up` の要否を決める／Tailscale のインストールは `/usr/bin/tailscale` の有無で判定する
 - **`incus` ロール**: 署名鍵を取得して指紋（assert に直書き）を確かめ、一致したときだけ鍵を置いて Zabbly の apt リポジトリを足し、`incus_package`（`incus-base` はコンテナのみ、`incus` は VM も）と `incus-ui-canonical` を入れる。default プロファイルの cloud-init vendor-data（`instance_*` の値でユーザー・SSH 鍵・タイムゾーン・ロケール）が効くのは `images:.../cloud` のイメージだけ
 - **`ssh2incus` ロール**: `ssh2incus_deb_url` が空なら丸ごと飛ばす
+- **ラズパイ本体に Docker を入れない**: iptables を自分で書き、ufw を通らずにポートが届くため。コンテナは Incus のインスタンスの中で動かす（理由は `docs/architecture.md`）
 - **秘密の値はファイルに書かない**: `tailscale_authkey` は `lookup('env', 'TS_AUTHKEY')` で読み、使うタスクには `no_log: true` を付ける。sudo パスワードもファイルに書かず、キーチェーンからラッパーの中だけで `--become-password-file` に渡す（`ansible.cfg` には書かず、`NOPASSWD` にもしない）
 
 ### 現状と方針の差

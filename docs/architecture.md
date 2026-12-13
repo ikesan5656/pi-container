@@ -82,6 +82,13 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
   - Recommends でだけ入るものは、今のところ明示して足していない。理由は、Pi OS Lite にもとからある（openssh-client・dbus・procps・systemd-timesyncd・gpg など）、先に動く `base` ロールの ufw が入れる（iptables）、使わない機能のもの（sshfs。`incus file mount` 用）のどれかだから。要るものが見つかったら、apt の `name` に明示して足す
 - default プロファイルの cloud-init vendor-data で、インスタンスの初期ユーザー・SSH 鍵・タイムゾーン・ロケールを決める。効くのは `images:.../cloud` のイメージだけ
 
+### ラズパイ本体に Docker を入れない
+
+- Docker は iptables（trixie では iptables-nft で、nftables の `ip filter`／`ip nat` テーブル）に DOCKER・DOCKER-USER などのチェーンを書き、FORWARD の既定を DROP にし、`br_netfilter` を読み込む。公開したポートが ufw を通らずに届くので、ufw の「受信は既定で拒否」という前提が崩れる。Incus の転送やブリッジ内の通信を止めるおそれもある（実機では未確認）
+- `docker` グループも root 相当
+- プレイブックの外で入れてあったものは、README の手順で 1 回だけ手で外し、プレイブックでは扱わない（外すタスクも、入っていないかの assert も置かない）。データの削除を伴う一度きりの作業で、毎回の反映に足すと、check モードでの扱いが難しくなり、誤って消す危険も増えるため
+- コンテナが要るときは、Incus のインスタンスの中で Docker を動かす（#5 を参照）
+
 ### エージェントによる実機の確認
 
 Claude Code（エージェント）に、ラズパイへの反映はさせず、ドライランと状態の読み取りだけをさせる。ドライラン（`--check --diff`）は sudo パスワードを要するので、パスワードの渡し方を絞ることで「反映できない」ことを守る。
@@ -103,7 +110,10 @@ Claude Code（エージェント）に、ラズパイへの反映はさせず、
 - **守りの性質（境界ではない）**: check モードでも実行されるものがある（`check_mode: false` のタスク、`delegate_to: localhost`・`local_action`・`connection: local`、`lookup('pipe')`、コレクションのコード）。そのため `pi-check.sh` は「うっかり反映しない」ための仕組みで、乗っ取られたエージェントに対する境界ではない。また、`ansible_host`・`ansible_ssh_*`・`ansible_connection`・`ansible_become_*` などの接続変数を playbook・ロール・group_vars（グループ名のファイルを含む）に書けば、接続先やパスワードの送り先を変えられる。このため、`pi-check.sh` は ④ でレビュー済みの差分にだけ流す。`security-reviewer` は、これらが増えていないかを見る
 - **deny の限界**: deny は Claude が実行するコマンドの先頭一致で、スクリプトの内部の呼び出しには効かない
 - **残る弱点**: 次は設定では止めきれない
-  - `admin_user` は `incus-admin` グループで root 相当なので、`ssh`・`ansible`・任意の playbook の実行は deny のままにする
+  - `admin_user` は `incus-admin` グループで root 相当なので、`ssh`・`ansible`・任意の playbook の実行は deny のままにする。`docker` グループからは外す（ラズパイ本体の Docker を外したため）。外したあとに、sudo のパスワードなしで root 相当になるグループが `incus-admin` だけになっているかは、実機で README の手順 8 の `id` で確かめる。`incus-admin` を残す理由は次のとおり
+    - ラズパイ上で `incus` を sudo なしで使う（README の `incus launch`）
+    - `scripts/make-ui-cert.sh` が ssh 先で sudo なしの `incus config trust add-certificate` を実行する（制限付きの `incus` グループでは trust を操作できない）
+    - `roles/incus/tasks/main.yml` が管理ユーザーを `incus-admin` に追加する前提になっている
   - キーチェーンは `-T /usr/bin/security` 付きで登録するので、確認ダイアログは出ず、ダイアログは守りにならない。`security` の deny は先頭一致なので、`bash -c`・`env` 経由・python などの経路は止めきれない
   - Bash の `sed` などでスクリプトや `ansible.cfg` を書き換える経路は、Edit・Write の deny では塞げない
 
