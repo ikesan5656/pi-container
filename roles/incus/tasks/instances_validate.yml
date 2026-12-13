@@ -17,11 +17,11 @@
 
 - name: インスタンスの項目名を確認
   ansible.builtin.assert:
-    that: item.keys() | difference(['name', 'image', 'type', 'cpu', 'memory', 'autostart', 'profiles', 'config']) | length == 0
+    that: item.keys() | difference(['name', 'image', 'type', 'cpu', 'memory', 'autostart', 'profiles', 'config', 'docker']) | length == 0
     fail_msg: >-
       {{ item.name | default('(名前なし)') }} に未知の項目があります:
-      {{ item.keys() | difference(['name', 'image', 'type', 'cpu', 'memory', 'autostart', 'profiles', 'config']) | join(', ') }}
-      （使える項目: name, image, type, cpu, memory, autostart, profiles, config）
+      {{ item.keys() | difference(['name', 'image', 'type', 'cpu', 'memory', 'autostart', 'profiles', 'config', 'docker']) | join(', ') }}
+      （使える項目: name, image, type, cpu, memory, autostart, profiles, config, docker）
     quiet: true
   loop: "{{ incus_instances | default([], true) }}"
   loop_control:
@@ -108,6 +108,31 @@
     fail_msg: >-
       {{ item.name | default('(名前なし)') }}: cpu・memory・autostart と、config の limits.cpu・limits.memory・boot.autostart は
       同時に書けません。どちらか一方にしてください。
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when: incus_instances | default([], true) | length > 0
+
+- name: docker の指定を確認
+  ansible.builtin.assert:
+    that:
+      - item.docker is not defined or item.docker is boolean
+      - not (item.docker | default(false)) or 'cloud-init.user-data' not in item.config | default({})
+      - >-
+        not (item.docker | default(false)) or item.type | default('container') != 'container'
+        or (item.config | default({}))['security.nesting'] | default('true') | string == 'true'
+      - not (item.docker | default(false)) or item.image | default('images:debian/13/cloud') is search('/cloud\Z')
+      - >-
+        not (item.docker | default(false))
+        or (item.config | default({}))['security.privileged'] | default('false') | string == 'false'
+    fail_msg: >-
+      {{ item.name | default('(名前なし)') }}: docker は true か false で書いてください。docker: true のときは、
+      config に cloud-init.user-data を書けません（Docker 用の設定とぶつかるため）。
+      コンテナでは config の security.nesting を "true"（小文字）以外にできません。
+      image は末尾が /cloud の cloud-init 入りイメージ（既定の images:debian/13/cloud など）にしてください。
+      また、特権コンテナで nesting を付けて Docker を動かすと隔離がほぼなくなるため、
+      docker: true のときは、config の security.privileged は書かないか、小文字の "false" だけにしてください。
     quiet: true
   loop: "{{ incus_instances | default([], true) }}"
   loop_control:
