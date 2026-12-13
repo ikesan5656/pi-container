@@ -9,7 +9,7 @@ Raspberry Pi を、Tailscale 経由でだけ入れる「自宅用VPS」にする
 
 | ロール | 内容 |
 |---|---|
-| base | セキュリティ更新の自動適用、SSH強化（鍵認証のみ・root禁止） |
+| base | セキュリティ更新の自動適用、SSH強化（鍵認証のみ・root禁止）、sudo のパスワード必須化（NOPASSWD を外す） |
 | tailscale | Tailscale のインストールとログイン |
 | incus | Zabbly リポジトリから Incus + WebUI、初期化、cloud-init 付き default プロファイル |
 | ssh2incus | インスタンスへ直接SSHで入るためのツール（任意） |
@@ -42,17 +42,17 @@ ansible-playbook site.yml -K                  # 反映（-K は sudo パスワ�
 
 Tailscale の認証キーを使う場合は、`TS_AUTHKEY=tskey-... ansible-playbook site.yml -K` のように環境変数で渡します（ファイルには書きません）。
 
+`-K` には `admin_user` のログインパスワードを渡します。Raspberry Pi OS の既定では `/etc/sudoers.d/010_pi-nopasswd` などで NOPASSWD になっていることがありますが、プレイブック（`base`）が `/etc/sudoers.d/` にある `admin_user` の NOPASSWD の行を外します。そのため、初回の反映から `-K` が必須です。付け忘れや、パスワードが違うときは、sudoers を変えずに中止します。反映後に、ラズパイで `sudo -k; sudo -n true` を実行して失敗すれば、パスワード必須です。
+
 ### sudo パスワードをキーチェーンに登録する（任意）
 
-`scripts/pi-check.sh`（ドライラン）と `scripts/pi-status.sh`（状態の読み取り）は、macOS のキーチェーンに登録した sudo パスワードを使います。Claude Code に実機の確認をさせるときに必要で、自分で使うだけなら不要です。
+`scripts/pi-check.sh`（ドライラン）と `scripts/pi-status.sh`（状態の読み取り）は、macOS のキーチェーンに登録した sudo パスワード（`admin_user` のログインパスワード）を使います。Claude Code に実機の確認をさせるときに必要で、自分で使うだけなら不要です。
 
 ```bash
 security add-generic-password -s pi-container -a become -T /usr/bin/security -w
 ```
 
 `-w` を最後に値なしで付けると、パスワードを対話で聞かれ、シェルの履歴に残りません。登録し直すときは `-U` を足します。項目名（サービス `pi-container`、アカウント `become`）は固定です。Ansible は、パスワードを取り出すスクリプトの出力から末尾の改行だけを取り除きます（前後のスペースはそのままパスワードの一部になります）。`-T /usr/bin/security` 付きで作った項目は、確認ダイアログなしで読めます。ダイアログが出るのは、キーチェーンがロック中のときと、`-T` なしで作った項目のときです。ロック中ならロックを解除し、`-T` なしで作ったなら、「常に許可」を選ぶか、`-U` を付けて登録し直します。
-
-前提として、`admin_user` の sudo がパスワード必須である必要があります。Raspberry Pi OS の既定では、`/etc/sudoers.d/010_pi-nopasswd` などで NOPASSWD になっていることがあるので、先に外してください。ラズパイで `sudo -k; sudo -n true` を実行して失敗すれば、パスワード必須です。
 
 ラッパーは、呼び出し元の `ANSIBLE_*` 環境変数を無視します（自分で `ANSIBLE_SSH_ARGS` などを設定していても、ラッパーでは効きません）。
 
@@ -330,6 +330,19 @@ sysctl net.ipv4.ip_forward
   - 接続先ポートが 22 でない（`firewall`）: ufw が SSH に許可するのは 22 番だけです。sshd を 22 番で動かして 22 番で流し直すか、`ssh_lockout_check: false` にします
   - 接続元が `ssh_allow_cidrs`（IPv4 のみ）にも Tailscale 経由（接続先がラズパイの `tailscale0` のアドレス）にも当たらない（`firewall`）: `ssh_allow_cidrs` に接続元の範囲を足すか、`inventory.yml` の `ansible_host` を Tailscale のホスト名にします。IPv6 の LAN からの接続や、接続元が取れないときも中止するので、IPv4 か Tailscale 経由で流し直してください。`tailscale0` がない（未ログイン）ときは Tailscale 経由とはみなしません
 - 確認が誤判定で止まるときは、`group_vars/all.yml` に `ssh_lockout_check: false` を書くと確認を飛ばせます（既定は `true`）。ufw の今のルールは見ない点に注意してください
+- `base` は、`admin_user` が sudo にパスワードを要する状態にします（`/etc/sudoers.d/` の NOPASSWD の行だけを消します。ほかのユーザーの行や `/etc/sudoers` 本体は書き換えません）。外す前に、sudo できなくなる状態や自動で直すと危ない設定があれば、メッセージに直し方を出して中止します。変数での切り替えはなく、常に外します。パスワード・`sudo` グループ・`/etc/sudoers` の既定の行・`-K`・接続ユーザーの確認は、外す行があるときだけ行います（手で外し済みなら飛ばします）。中止する条件と直し方は次のとおりです
+  - `admin_user` のパスワードの状態が `P`（設定済み）でない: ラズパイで `sudo passwd <admin_user>` でパスワードを設定します
+  - `admin_user` が `sudo` グループにいない: `sudo usermod -aG sudo <admin_user>` で足します。`sudo` グループそのものがないときは、getent のエラーで止まります（通常は起きません）
+  - `/etc/sudoers` に `%sudo ALL=(ALL:ALL) ALL`（Debian の既定の行）がない: `sudo visudo` で戻します
+  - 接続しているユーザーが `admin_user` でない: `-K` のパスワードの確認（su）の前提なので中止します。`ssh_lockout_check: false` でも確かめます。`admin_user` か `ansible_user` を合わせます
+  - `-K` を付けていない、またはパスワードが違う: `-K` を付け、`admin_user` のログインパスワードで流し直します
+  - NOPASSWD や Defaults が自動では直せない形で残っている（外す行の有無にかかわらず毎回確かめます）: `/etc/sudoers` 本体の NOPASSWD、グループ指定（`%`）・`ALL`・別名・ユーザーの列挙などで `admin_user` に効きうる NOPASSWD、`Defaults` の `!authenticate`・`exempt_group`・`rootpw`・`targetpw`・`runaspw`。`Defaults !rootpw` のような否定形は中止しませんが、`Defaults ! rootpw` のように `!` と名前の間に空白があると、無害でも中止します。`sudo visudo`（または `sudo visudo -f <ファイル>`）で該当行を消してから流し直します
+  - include がある: `/etc/sudoers` の `/etc/sudoers.d` 以外の include、`/etc/sudoers.d` のファイルの中の include（`#include`・`#includedir`・`@include`・`@includedir`）。`sudo visudo`（または `sudo visudo -f <ファイル>`）で該当行を消してから流し直します
+  - `/etc/sudoers.d` にシンボリックリンクがある: リンクを実体のファイルに置き換えるか、消してから流し直します
+  - 外したあとにパスワードなしで sudo できる経路が残っている: 外したあと、root で `sudo -n -l -U <admin_user>` を実行し、出力に `NOPASSWD`・`!authenticate`・`exempt_group` が残っていれば中止します。コマンドを限った NOPASSWD（`NOPASSWD: /bin/bash` など）も対象です。`sudo -l -U <admin_user>` で確認して、該当の設定を消します
+  - `admin_user` として `sudo -k -n true` がパスワードを求めずに通る、または確認に失敗した: 上の出力の文字列照合とは別に、root から `admin_user` として実際に `sudo -k -n true` を試し、パスワードを求められること（終了コード 1 で、stderr に `password is required`）を確かめます。そうならなければ（`runuser` の失敗なども含めて）中止します。`sudo -l -U <admin_user>` で残っている経路を確認して、手で直します。PAM の設定（`/etc/pam.d/sudo` など）は確かめません
+  - `sudo -n -l -U <admin_user>` 自体が失敗した（`admin_user` に sudo の権限がないときなど）: 「経路が残っている」とは別のメッセージで中止します。`sudo -l -U <admin_user>` で理由を確認し、権限を直してから流し直します
+- cloud-init が初回起動時に NOPASSWD の行を書くことがあり、インスタンスの ID が変わると書き戻されることがあります。書き戻されてから次の反映までは NOPASSWD が残ります。次の反映で再び外れます（cloud-init 自体は止めません）
 - ssh2incus はベータ版です。`ssh2incus_deb_url` には [Releases](https://github.com/mobydeck/ssh2incus/releases) にある arm64 の `.deb` の URL を指定します
 - SD カードは遅く、壊れやすいです。長く使うなら USB SSD から起動するのがおすすめです
 - `inventory.yml`・`group_vars/all.yml`・`certs/` は `.gitignore` 済みです。コミットしないでください
