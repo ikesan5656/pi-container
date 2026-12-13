@@ -69,6 +69,11 @@ ssh -p 2222 <インスタンス内ユーザー>@<インスタンス名>~<ホス�
 ## 注意
 
 - `ssh_allow_cidrs` は、Tailscale が動く前にロックアウトされないための保険です。Tailscale での接続を確認できたら空にしても構いません
+- 反映の前に、締め出されないかを 3 つ確かめ、危ないときは中止します。メッセージに直し方が出ます。確認は既定で有効なので、既存の `group_vars/all.yml` に何も足さなくて構いません
+  - 接続しているユーザーが `admin_user` と違う（`base`）: `group_vars/all.yml` の `admin_user` か、`inventory.yml` の `ansible_user`（`~/.ssh/config` の `User` でも可）を合わせます
+  - 接続先ポートが 22 でない（`firewall`）: ufw が SSH に許可するのは 22 番だけです。sshd を 22 番で動かして 22 番で流し直すか、`ssh_lockout_check: false` にします
+  - 接続元が `ssh_allow_cidrs`（IPv4 のみ）にも Tailscale 経由（接続先がラズパイの `tailscale0` のアドレス）にも当たらない（`firewall`）: `ssh_allow_cidrs` に接続元の範囲を足すか、`inventory.yml` の `ansible_host` を Tailscale のホスト名にします。IPv6 の LAN からの接続や、接続元が取れないときも中止するので、IPv4 か Tailscale 経由で流し直してください。`tailscale0` がない（未ログイン）ときは Tailscale 経由とはみなしません
+- 確認が誤判定で止まるときは、`group_vars/all.yml` に `ssh_lockout_check: false` を書くと確認を飛ばせます（既定は `true`）。ufw の今のルールは見ない点に注意してください
 - ssh2incus はベータ版です。`ssh2incus_deb_url` には [Releases](https://github.com/mobydeck/ssh2incus/releases) にある arm64 の `.deb` の URL を指定します
 - SD カードは遅く、壊れやすいです。長く使うなら USB SSD から起動するのがおすすめです
 - `inventory.yml`・`group_vars/all.yml`・`certs/` は `.gitignore` 済みです。コミットしないでください

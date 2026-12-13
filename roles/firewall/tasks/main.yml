@@ -1,4 +1,114 @@
 ---
+- name: SSH の接続元を確認（ufw で締め出さないため）
+  ansible.builtin.command: printenv SSH_CONNECTION
+  become: false
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: firewall_ssh_connection
+  when: ssh_lockout_check | default(true) | bool
+
+# SSH_CONNECTION は「接続元IP 接続元ポート 接続先IP 接続先ポート」
+- name: SSH_CONNECTION から接続元・接続先を取り出す
+  ansible.builtin.set_fact:
+    firewall_ssh_source_ip: >-
+      {{ (firewall_ssh_connection.stdout.split() + ['', '', '', ''])[0]
+         | lower | regex_replace('^::ffff:', '') }}
+    firewall_ssh_dest_ip: >-
+      {{ (firewall_ssh_connection.stdout.split() + ['', '', '', ''])[2]
+         | lower | regex_replace('^::ffff:', '') }}
+    firewall_ssh_dest_port: >-
+      {{ (firewall_ssh_connection.stdout.split() + ['', '', '', ''])[3] }}
+  when: ssh_lockout_check | default(true) | bool
+
+- name: 接続元が ufw の有効化後も 22 番に届くか判定
+  ansible.builtin.set_fact:
+    firewall_ssh_via_tailscale: >-
+      {%- set ts = ansible_facts['tailscale0'] | default({}) -%}
+      {%- set ns = namespace(addrs=[]) -%}
+      {%- if ts['ipv4'] is defined and ts['ipv4'] is mapping and ts['ipv4']['address'] is defined -%}
+        {%- set ns.addrs = ns.addrs + [ts['ipv4']['address'] | lower] -%}
+      {%- endif -%}
+      {%- if ts['ipv6'] is defined and ts['ipv6'] is sequence and ts['ipv6'] is not string -%}
+        {%- for v6 in ts['ipv6'] -%}
+          {%- if v6['address'] is defined -%}
+            {%- set ns.addrs = ns.addrs + [v6['address'] | lower] -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {{ firewall_ssh_dest_ip != '' and firewall_ssh_dest_ip in ns.addrs }}
+    firewall_ssh_via_lan: >-
+      {%- set ns = namespace(ok=false) -%}
+      {%- set src = firewall_ssh_source_ip -%}
+      {%- set ipv4 = '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' -%}
+      {%- if src is match(ipv4) -%}
+        {%- set o = src.split('.') | map('int') | list -%}
+        {%- set src_int = ((o[0] * 256 + o[1]) * 256 + o[2]) * 256 + o[3] -%}
+        {%- for cidr in (ssh_allow_cidrs | default([], true)) -%}
+          {%- set c = (cidr | string).split('/') -%}
+          {%- set prefix = c[1] if c | length > 1 else '32' -%}
+          {%- if c[0] is match(ipv4) and prefix is match('^[0-9]{1,2}$') and prefix | int <= 32 -%}
+            {%- set n = c[0].split('.') | map('int') | list -%}
+            {%- set net_int = ((n[0] * 256 + n[1]) * 256 + n[2]) * 256 + n[3] -%}
+            {%- set size = 2 ** (32 - (prefix | int)) -%}
+            {%- if src_int // size == net_int // size -%}{%- set ns.ok = true -%}{%- endif -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {{ ns.ok }}
+  when: ssh_lockout_check | default(true) | bool
+
+- name: 接続元が取れなければ中止
+  ansible.builtin.assert:
+    that: firewall_ssh_source_ip != ''
+    quiet: true
+    fail_msg: >-
+      SSH の接続元（SSH_CONNECTION）が取れませんでした（ローカル接続など）。
+      ufw を有効にしてよいか判断できないため中止します。
+      確認を飛ばすなら ssh_lockout_check: false にします。
+  when: ssh_lockout_check | default(true) | bool
+
+- name: 接続先ポートが 22 番でなければ中止
+  ansible.builtin.assert:
+    that: firewall_ssh_dest_port | string == '22'
+    quiet: true
+    fail_msg: >-
+      いまの接続先ポートは {{ firewall_ssh_dest_port }} 番です。
+      ufw が SSH に許可するのは 22 番だけなので、ufw を有効にすると SSH が切れます。
+      sshd を 22 番で動かして接続するか、確認を飛ばすなら ssh_lockout_check: false にします。
+  when:
+    - ssh_lockout_check | default(true) | bool
+    - firewall_ssh_source_ip != ''
+
+- name: 接続元が IPv6 で判定できなければ中止
+  ansible.builtin.assert:
+    that: firewall_ssh_via_tailscale | bool or ':' not in firewall_ssh_source_ip
+    quiet: true
+    fail_msg: >-
+      接続元 {{ firewall_ssh_source_ip }} は IPv6 のため、ssh_allow_cidrs に入るか判定できません
+      （Tailscale（tailscale0）経由の接続だけは判定できます）。
+      IPv4 か Tailscale 経由で接続して流し直してください。
+      確認を飛ばすなら ssh_lockout_check: false にします。
+  when:
+    - ssh_lockout_check | default(true) | bool
+    - firewall_ssh_source_ip != ''
+
+- name: 接続元が届かなければ中止
+  ansible.builtin.assert:
+    that: firewall_ssh_via_lan | bool or firewall_ssh_via_tailscale | bool
+    quiet: true
+    fail_msg: >-
+      いまの接続元 {{ firewall_ssh_source_ip }} は、
+      ssh_allow_cidrs（{{ ssh_allow_cidrs | default([], true) | join(', ') or '空' }}）にも入らず、
+      Tailscale（tailscale0）経由の接続でもありません。
+      ufw を有効にすると SSH が切れるため中止します。
+      group_vars/all.yml の ssh_allow_cidrs に接続元の範囲（例: 192.168.1.0/24）を足すか、
+      inventory.yml の ansible_host を Tailscale のホスト名にして流し直してください。
+      確認を飛ばすなら ssh_lockout_check: false にします。
+  when:
+    - ssh_lockout_check | default(true) | bool
+    - firewall_ssh_source_ip != ''
+
 - name: Tailscale 経由のみ許可（SSH / WebUI / ssh2incus）
   community.general.ufw:
     rule: allow

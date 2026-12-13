@@ -1,4 +1,24 @@
 ---
+- name: SSH で接続しているユーザーを確認（AllowUsers で締め出さないため）
+  ansible.builtin.command: id -un
+  become: false
+  check_mode: false
+  changed_when: false
+  register: base_login_user
+  when: ssh_lockout_check | default(true) | bool
+
+- name: 接続ユーザーが admin_user と違えば中止
+  ansible.builtin.assert:
+    that: base_login_user.stdout == admin_user
+    quiet: true
+    fail_msg: >-
+      いま SSH で接続しているユーザー（{{ base_login_user.stdout }}）が admin_user（{{ admin_user }}）と違います。
+      このまま進めると sshd の AllowUsers で {{ base_login_user.stdout }} が入れなくなるため中止します。
+      group_vars/all.yml の admin_user を {{ base_login_user.stdout }} にするか、
+      inventory.yml の ansible_user（または ~/.ssh/config の User）を {{ admin_user }} にしてください。
+      確認を飛ばすなら ssh_lockout_check: false にします。
+  when: ssh_lockout_check | default(true) | bool
+
 - name: 鍵認証が設定済みか確認（パスワードログイン無効化の前提）
   ansible.builtin.stat:
     path: "/home/{{ admin_user }}/.ssh/authorized_keys"
