@@ -8,6 +8,10 @@
     fail_msg: incus_package は incus-base（コンテナのみ・WebUI なし）か incus（VM も・WebUI あり）にしてください。
     quiet: true
 
+# 作るインスタンスの書き間違いは、Incus の導入より前に止める
+- name: 作るインスタンスの一覧を検証
+  ansible.builtin.import_tasks: instances_validate.yml
+
 # 鍵は get_url で置かず、読んで指紋を確かめてから配置する（check モードの get_url は毎回 changed になるため。理由は docs/architecture.md）
 - name: Zabbly の署名鍵を取得（読むだけ）
   ansible.builtin.uri:
@@ -104,3 +108,7 @@
     stdin: "{{ lookup('template', 'vendor-data.yml.j2') }}"
   changed_when: true
   when: incus_vendor_data.stdout | trim != lookup('template', 'vendor-data.yml.j2') | trim
+
+# 変数に書いたインスタンスのうち、まだないものだけを作る（cloud-init の設定より後）
+- name: 変数に書いたインスタンスを作成
+  ansible.builtin.import_tasks: instances.yml

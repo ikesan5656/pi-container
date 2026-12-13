@@ -1,0 +1,125 @@
+---
+# incus_instances の書き間違いを、Incus の導入や作成より前に見つけて中止する（assert は check モードでも動く）
+# 変数が未定義（既存の all.yml に足していない）でも動くよう、default([], true) で読む
+- name: incus_instances が辞書の一覧か確認
+  ansible.builtin.assert:
+    that:
+      - incus_instances is sequence
+      - incus_instances is not string
+      - incus_instances is not mapping
+      - incus_instances | reject('mapping') | list | length == 0
+    fail_msg: incus_instances は辞書の一覧で書いてください（各要素に name が必須）。
+    quiet: true
+  when:
+    - incus_instances is defined
+    - incus_instances is not none
+    - incus_instances is not sequence or incus_instances is string or incus_instances is mapping or incus_instances | length > 0
+
+- name: インスタンスの項目名を確認
+  ansible.builtin.assert:
+    that: item.keys() | difference(['name', 'image', 'type', 'cpu', 'memory', 'autostart', 'profiles', 'config']) | length == 0
+    fail_msg: >-
+      {{ item.name | default('(名前なし)') }} に未知の項目があります:
+      {{ item.keys() | difference(['name', 'image', 'type', 'cpu', 'memory', 'autostart', 'profiles', 'config']) | join(', ') }}
+      （使える項目: name, image, type, cpu, memory, autostart, profiles, config）
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when: incus_instances | default([], true) | length > 0
+
+- name: インスタンス名を確認
+  ansible.builtin.assert:
+    that: item.name is defined and item.name is string and item.name is match('^[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z')
+    fail_msg: >-
+      インスタンス名は必須で、英字で始まり、英数字とハイフンだけの 63 文字以内、末尾はハイフン以外にしてください
+      （{{ item.name | default('(名前なし)') }}）。
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when: incus_instances | default([], true) | length > 0
+
+- name: image と type を確認
+  ansible.builtin.assert:
+    that:
+      - item.image is not defined or (item.image is string and item.image | trim | length > 0)
+      - item.type | default('container') in ['container', 'virtual-machine']
+    fail_msg: >-
+      {{ item.name | default('(名前なし)') }}: image は空でない文字列、type は container か virtual-machine にしてください。
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when: incus_instances | default([], true) | length > 0
+
+- name: VM に必要なパッケージを確認
+  ansible.builtin.assert:
+    that: item.type | default('container') != 'virtual-machine' or incus_package == 'incus'
+    fail_msg: "{{ item.name | default('(名前なし)') }}: VM には incus_package: incus が必要です（incus-base はコンテナのみ）。"
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when: incus_instances | default([], true) | length > 0
+
+- name: cpu・memory・autostart・profiles を確認
+  ansible.builtin.assert:
+    that:
+      - item.cpu is not defined or ((item.cpu is string or item.cpu is number) and item.cpu is not boolean)
+      - item.memory is not defined or ((item.memory is string or item.memory is number) and item.memory is not boolean)
+      - item.autostart is not defined or item.autostart is boolean
+      - item.profiles is not defined or (item.profiles is sequence and item.profiles is not string and item.profiles is not mapping)
+      - item.profiles is not defined or item.profiles | length > 0
+      - item.profiles is not defined or item.profiles | reject('string') | list | length == 0
+      - item.profiles is not defined or item.profiles | map('trim') | select('equalto', '') | list | length == 0
+    fail_msg: >-
+      {{ item.name | default('(名前なし)') }}: cpu・memory は文字列か数値、autostart は true か false、
+      profiles は空でない文字列の一覧にしてください。
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when: incus_instances | default([], true) | length > 0
+
+- name: config の形を確認
+  ansible.builtin.assert:
+    that:
+      - item.config is not defined or item.config is mapping
+      - item.config is not defined or item.config | dict2items | map(attribute='value') | select('mapping') | list | length == 0
+      - item.config is not defined or item.config | dict2items | map(attribute='value') | select('sequence') | reject('string') | list | length == 0
+      - item.config is not defined or item.config | dict2items | map(attribute='value') | select('boolean') | list | length == 0
+      - item.config is not defined or item.config | dict2items | map(attribute='value') | select('none') | list | length == 0
+    fail_msg: >-
+      {{ item.name | default('(名前なし)') }}: config はキーと値の辞書にし、値は文字列か数値にしてください（値を空にしない）。
+      真偽値は引用符で囲んで "true"・"false" と書いてください（引用符なしの true は "True" に変わってしまうため）。
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when: incus_instances | default([], true) | length > 0
+
+- name: config と専用の項目の重なりを確認
+  ansible.builtin.assert:
+    that:
+      - not (item.cpu is defined and 'limits.cpu' in item.config | default({}))
+      - not (item.memory is defined and 'limits.memory' in item.config | default({}))
+      - not (item.autostart is defined and 'boot.autostart' in item.config | default({}))
+    fail_msg: >-
+      {{ item.name | default('(名前なし)') }}: cpu・memory・autostart と、config の limits.cpu・limits.memory・boot.autostart は
+      同時に書けません。どちらか一方にしてください。
+    quiet: true
+  loop: "{{ incus_instances | default([], true) }}"
+  loop_control:
+    label: "{{ item.name | default('(名前なし)') }}"
+  when: incus_instances | default([], true) | length > 0
+
+- name: インスタンス名の重複を確認
+  ansible.builtin.assert:
+    that: (incus_instances | default([], true) | map(attribute='name') | list | unique | length) == (incus_instances | default([], true) | length)
+    fail_msg: >-
+      インスタンス名が重複しています:
+      {{ incus_instances | map(attribute='name') | community.general.counter | dict2items
+      | selectattr('value', '>', 1) | map(attribute='key') | join(', ') }}
+    quiet: true
+  when: incus_instances | default([], true) | length > 0
