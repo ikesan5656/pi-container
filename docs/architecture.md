@@ -21,7 +21,7 @@ Raspberry Pi（Raspberry Pi OS Lite 64-bit / Debian 13 trixie / arm64）
 | ----------- | ------------------------------------------------------------------------------------- |
 | `base`      | `authorized_keys` の確認、unattended-upgrades、sshd の drop-in による強化             |
 | `tailscale` | 公式スクリプトでのインストール、認証キーがあればログイン                              |
-| `incus`     | Zabbly の鍵（指紋確認）とリポジトリ、Incus と WebUI、preseed による初期化、cloud-init |
+| `incus`     | Zabbly の鍵（指紋確認のうえで配置）とリポジトリ、Incus と WebUI、preseed による初期化、cloud-init |
 | `ssh2incus` | `.deb` の取得とインストール、待ち受けポート（`ssh2incus_deb_url` が空なら飛ばす）     |
 | `firewall`  | ufw の許可ルールと有効化                                                              |
 
@@ -58,7 +58,7 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 手順として `--check --diff` での確認を前提にしているため、check モードで最後まで流れる必要がある。
 
 - 状態を読むだけのコマンドは `check_mode: false` で実際に実行し、`changed_when: false` で変更扱いにしない
-- check モードでは入っていないパッケージや取得していないファイルに依存する手順（鍵の指紋の確認、`.deb` のインストールなど）は `when: not ansible_check_mode` で飛ばす
+- check モードでは入っていないパッケージや取得していないファイルに依存する手順（`.deb` のインストールなど）は `when: not ansible_check_mode` で飛ばす
 
 ### 冪等性
 
@@ -67,11 +67,11 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - `incus storage show default` が成功すれば初期化済みとみなし、`incus admin init --preseed` を飛ばす
 - default プロファイルの今の `cloud-init.vendor-data` と `vendor-data.yml.j2` の描画結果を比べ、違うときだけ設定する
 - `tailscale status --json` の `BackendState` が `Running` なら `tailscale up` を飛ばす
-- Tailscale のインストールは `creates: /usr/bin/tailscale` で一度だけにする
+- Tailscale は `/usr/bin/tailscale` があれば、インストールスクリプトの取得とインストールの両方を飛ばす（`/tmp` は再起動で消えるため、取得物の有無では判定しない。`creates: /usr/bin/tailscale` は保険で残す）
 
 ### 外部からの取得と秘密の値
 
-- Zabbly の署名鍵は取得後に指紋を確かめ、公式の値（assert に直書き）と一致しなければ中止する
+- Zabbly の署名鍵は、`uri` で読むだけで取得（ファイルには置かない）→ `gpg --show-keys --with-colons` に stdin で渡して指紋を取得 → 公式の値（assert に直書き）と一致しなければ中止 → 一致したときだけ `copy`（`content`）で `/etc/apt/keyrings/zabbly.asc` に置く、の順にする。指紋の確認は check モードでも実行し、すり替わった鍵がディスクに残らない。置くのは中身が変わったときだけで、`--diff` に差分が出る。`get_url` を使わないのは、check モードでは HEAD で取るため本文が空になり、既存の鍵と一致せず毎回変更扱いになるため。ssh2incus の `.deb` は `get_url` のまま（`ssh2incus_deb_url` が空なら飛ばす）
 - Tailscale の認証キーは `TS_AUTHKEY` 環境変数からだけ読み、`tailscale up` のタスクには `no_log: true` を付ける。ファイルには書かない
 - WebUI のクライアント証明書（`certs/`）、`inventory.yml`、`group_vars/all.yml` は gitignore 対象
 
@@ -99,7 +99,7 @@ Claude Code（エージェント）に、ラズパイへの反映はさせず、
 - **前提**: `admin_user` の sudo がパスワード必須であること。Raspberry Pi OS の既定で NOPASSWD（`/etc/sudoers.d/010_pi-nopasswd` など）になっている場合は、先に外す。確かめ方は、ラズパイで `sudo -k; sudo -n true` が失敗すれば、パスワード必須
 - **worktree**: ラッパーは、worktree の有無にかかわらず常にメインのチェックアウトの `inventory.yml`（隣の `group_vars/all.yml` も一緒に読まれる）だけを使う（worktree 側を優先しない）。`inventory.yml`・`group_vars/all.yml`・`group_vars/all.yaml`・`group_vars/all.json`・`group_vars/all`（拡張子なし）・`group_vars/all/`・`host_vars/` は、エージェントの Read・Edit・Write を deny している（`group_vars/all.example.yml` は対象外）。グループ名のファイル（`group_vars/<グループ名>.yml`）や play・ロールの vars にも接続変数を書かない（④ のレビューで見る）
 - **変更を人の手に限る**: `scripts/pi-check.sh`・`scripts/pi-status.sh`・`scripts/lib/`・`scripts/keychain-become-pass.sh`・`ansible.cfg` は、エージェント（`implementer` を含む）が Edit・Write しない（deny）。変更はユーザーが手で行う。ラッパーや `ansible.cfg` を書き換えられると、固定した `--check` やパスワードの取り出し口の絞り込みが外れるため
-- **check モードで実機に残るもの**: 通常、実際に実行されるのは、ファクト収集と `check_mode: false` の読み取りだけ（例外は下の「守りの性質」）。ラズパイに残るのは `~/.ansible/tmp` の一時ファイルとログ程度
+- **check モードで実機に残るもの**: 通常、実際に実行されるのは、ファクト収集と `check_mode: false` の読み取り（Zabbly の鍵の取得（GET）と `gpg --show-keys` を含む）だけ（例外は下の「守りの性質」）。ラズパイに残るのは `~/.ansible/tmp` の一時ファイルとログ程度。play は become で root として動くため、一度も反映していないホストでは、`gpg --show-keys` がドライランだけで `/root/.gnupg` を作ることがある（鍵リングへの取り込みはしない。反映済みのホストでは以前の実行ですでにある）
 - **守りの性質（境界ではない）**: check モードでも実行されるものがある（`check_mode: false` のタスク、`delegate_to: localhost`・`local_action`・`connection: local`、`lookup('pipe')`、コレクションのコード）。そのため `pi-check.sh` は「うっかり反映しない」ための仕組みで、乗っ取られたエージェントに対する境界ではない。また、`ansible_host`・`ansible_ssh_*`・`ansible_connection`・`ansible_become_*` などの接続変数を playbook・ロール・group_vars（グループ名のファイルを含む）に書けば、接続先やパスワードの送り先を変えられる。このため、`pi-check.sh` は ④ でレビュー済みの差分にだけ流す。`security-reviewer` は、これらが増えていないかを見る
 - **deny の限界**: deny は Claude が実行するコマンドの先頭一致で、スクリプトの内部の呼び出しには効かない
 - **残る弱点**: 次は設定では止めきれない
