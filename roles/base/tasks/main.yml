@@ -31,6 +31,9 @@
       {{ admin_user }} の authorized_keys がありません。
       このまま進めるとSSHで入れなくなるため中止します（ssh-copy-id で鍵を登録してください）。
 
+- name: sudo をパスワード必須にする（NOPASSWD を外す）
+  ansible.builtin.import_tasks: sudo.yml
+
 - name: 必要なパッケージ
   ansible.builtin.apt:
     name: [unattended-upgrades, ufw]

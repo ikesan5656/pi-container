@@ -19,7 +19,7 @@ Raspberry Pi（Raspberry Pi OS Lite 64-bit / Debian 13 trixie / arm64）
 
 | ロール      | 役割                                                                                  |
 | ----------- | ------------------------------------------------------------------------------------- |
-| `base`      | `authorized_keys` の確認、unattended-upgrades、sshd の drop-in による強化             |
+| `base`      | `authorized_keys` の確認、sudo の NOPASSWD を外す、unattended-upgrades、sshd の drop-in による強化 |
 | `tailscale` | 公式スクリプトでのインストール、認証キーがあればログイン                              |
 | `incus`     | Zabbly の鍵（指紋確認のうえで配置）とリポジトリ、Incus と WebUI、preseed による初期化、cloud-init |
 | `ssh2incus` | `.deb` の取得とインストール、待ち受けポート（`ssh2incus_deb_url` が空なら飛ばす）     |
@@ -52,6 +52,26 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - Tailscale 以外の IPv6 の接続元や、接続元が取れないとき（ローカル接続など）は、判定できないので中止する。誤判定で止まるときは `ssh_lockout_check: false` にする
 
 限界として、IP とポートだけで判定し、ufw の現在のルールは読まない。反映済みのラズパイで、古い許可のルールが残っていて実際は届くときでも、`ssh_allow_cidrs` に入らなければ止まることがある（このときも `ssh_lockout_check: false`）。
+
+### sudo をパスワード必須にする
+
+`base` は、最初に `/etc/sudoers.d/` の `admin_user` の NOPASSWD の行を消し、sudo にパスワードを要する状態にする（`roles/base/tasks/sudo.yml`）。
+
+- **理由**: NOPASSWD だと、SSH の鍵だけで root になれる。鍵が漏れた場合や、エージェントの実行経路の乗っ取りで被害が root まで届く。パスワード必須にして塞ぐのは sudo の経路だけで、`incus-admin` グループ経由の経路は残る（下の「範囲外」を参照）。「エージェントによる実機の確認」の守りの 3 段目（ラズパイを `NOPASSWD` にしない）を、初回の反映以降はプレイブックで保つ
+- **置き場所**: `base` の `authorized_keys` の assert の直後、apt と sshd の drop-in より前。確認をすべて変更前に終わらせるため。sudo のタスクが失敗しても、sshd の設定が通知した handler が宙に浮かない（後ろに置くと、失敗した回で reload されず、次の回は変更なしになって reload されないまま残る）。sshd・ufw は触らないので、ロックアウトには関係しない
+- **消す範囲**: ユーザー欄が `admin_user` 1 つだけの NOPASSWD の行。ほかのユーザーの行や、ファイルの中のほかの行・コメントは残す。中身が空になったファイル（`010_pi-nopasswd` など）は残す。`/etc/sudoers` 本体は書き換えない
+- **行だけを消す理由**: ファイルごとの退避や置き換えより、`90-cloud-init-users` のようにほかの行が入るファイルを壊さない。`visudo -cf` で検証してから書く
+- **自動では外さずに中止するもの**: 本体の NOPASSWD、グループ指定（`%`）・netgroup（`+`）・`ALL`・別名・uid・ユーザーの列挙など `admin_user` に効きうる NOPASSWD の行、`Defaults` の `!authenticate`・`exempt_group`・`rootpw`・`targetpw`・`runaspw`（`Defaults !rootpw` のような否定形は中止しない）、`/etc/sudoers` の `/etc/sudoers.d` 以外の include、`/etc/sudoers.d` のファイルの中の include（`#include`・`#includedir`・`@include`・`@includedir`）、`/etc/sudoers.d` のシンボリックリンク。どれも自動で直すと、ほかの設定を壊すおそれがあるため、直し方を出して止める。直し方は、行は `sudo visudo`（sudoers.d のファイルなら `sudo visudo -f <ファイル>`）で消す、シンボリックリンクはリンクを実体のファイルに置き換えるか、消す
+- **事前検出の範囲と限界**: 事前の検出は正規表現で、行の継続（`\`）・別名の中身・include の入れ子は解かない。誤検出は安全側に倒しており、`Defaults ! rootpw` のように `!` と名前の間に空白がある否定形は、無害でも中止する。PAM の設定（`/etc/pam.d/sudo` の `pam_permit` など）は確かめない（範囲外。既定の PAM はパスワードを求め、書き換えるには先に root が要る）
+- **外したあとの `sudo -l -U` の確認**: 事前検出の取りこぼしに備え、外したあとに、root で `sudo -n -l -U <admin_user>` を実行し、出力に `NOPASSWD`・`!authenticate`・`exempt_group` がないことを毎回確かめ、あれば中止する。sudo 自身の解釈で見るので、行の継続・別名・include の入れ子・コマンドを限った NOPASSWD（`NOPASSWD: /bin/bash` など）も拾える。`sudo -n -l -U` 自体が失敗したとき（`admin_user` に sudo の権限がないときなど）は、別のメッセージで中止する
+- **runuser による確認**: 上の出力の文字列照合に頼らず、root から `/usr/sbin/runuser -u <admin_user> -- /usr/bin/sudo -k -n true` を実行し、`admin_user` として、sudoers の判定でパスワードを求められること（終了コード 1 で、stderr に `password is required`）を、認証のキャッシュを使わずに実際に確かめる（`-k` でキャッシュを捨て、`-n` で入力を待たない）。通ってしまえば中止する
+- **外す前の確認（外す行があるときだけ）**: パスワードの状態が `P` であること、`sudo` グループに入っていること、本体に Debian の既定の `%sudo` の行があること、接続ユーザーが `admin_user` であること、`-K` のパスワードが正しいことを確かめる。外したあとに sudo できなくなるのを防ぐため。手で外し済みなら飛ばす。`sudo` グループそのものがないときは、assert ではなく getent のエラーで止まる
+- **毎回行う確認**: 本体・sudoers.d の経路の確認（上の「自動では外さずに中止するもの」）は、外す行の有無にかかわらず毎回行う
+- **su で確かめる理由**: `-K` のパスワードが正しいかを、外す前に確かめる。NOPASSWD が効いている間は、sudo ではパスワードの正否が分からない。一般ユーザーが自分に su するとパスワードを聞かれ、Ansible が `-K` の値を渡す。sudo も同じパスワードで認証するので、外したあとに sudo が通るかを前もって確かめられる。接続ユーザーが `admin_user` であることが前提（違えば中止する。`ssh_lockout_check: false` でも確かめる）。付け忘れ・誤りなら、sudoers を変えずに中止する
+- **後続の become が失敗しない根拠**: Ansible の sudo の become は、パスワードがあると `-n` を外してプロンプトつきで起動し、聞かれたらパスワードを渡す。sudo は起動のたびに sudoers を読み直すので、外した次のタスクからパスワードを聞かれ、Ansible が答える。認証のキャッシュ（Debian は `timestamp_type=tty`）には頼らない。handler も同じ
+- **check モード**: 読み取り（探索・`getent`・`slurp`）はそのまま動き、`passwd -S`・`id -un`・su の確認・`visudo`・`sudo -n -l -U`・`runuser ... sudo -k -n true` は `check_mode: false` で実行する。消える行は diff に出る。外したあとの確認は、行が残っている check の間は飛ばす
+- **cloud-init の書き戻し**: cloud-init の `users-groups` は per-instance で、インスタンスの ID が変わらない限り再実行されない。再実行されて行が足し直されても、書き戻されてから次の反映までは NOPASSWD が残り、次の反映で再び外れる。cloud-init を止めることは範囲外とする
+- **範囲外**: `incus-admin` グループ（root 相当）経由の経路は、sudo をパスワード必須にしても残る（残す理由は「エージェントによる実機の確認」の「残る弱点」の `incus-admin` を参照。`docker` グループはラズパイ本体の Docker を外したので対象外）。この確認は認証ログに記録が残る（su、`sudo -n -l -U`、`runuser ... sudo -k -n true` の実行）
 
 ### check モードで動く
 
@@ -103,10 +123,10 @@ Claude Code（エージェント）に、ラズパイへの反映はさせず、
 - **`lookup('pipe')` を採らない理由**: `group_vars` や playbook に `lookup('pipe', 'security ...')` を書くと、どの `ansible-playbook` の実行でもキーチェーンを読むので、取り出し口がラッパーに閉じない。`group_vars` は全実行で評価されるので、`--syntax-check` などでも読まれうる
 - **環境の掃除**: 共通処理（`scripts/lib/pi-common.sh`）は、`ANSIBLE_*` のすべて・`BASH_ENV`・`ENV`・`PYTHONPATH`・`CDPATH`・`GIT_DIR`・`GIT_COMMON_DIR`・`GIT_WORK_TREE` を unset し、`PATH` を `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` に固定する。この掃除と PATH の固定は、inventory の解決（`git`・`cd`）より前に行う。`BASH_ENV`・`ENV` の unset は、ラッパー自身の起動時にはすでに効いているので、子プロセス（ansible 以降）への持ち越しを防ぐためのもの。呼び出し元の `ANSIBLE_*` は無視される。`SHELLOPTS` は bash が読み取り専用で取り込むので unset できない。そのため、パスワード用スクリプトは `#!/bin/bash -p` と `set +x` で守る（xtrace でパスワードが漏れないようにする）
 - **`pi-status.sh services` の出力**: `systemctl show --property=Id,LoadState,ActiveState,SubState` で、ユニットごとに `Id=`・`LoadState=`・`ActiveState=`・`SubState=` のブロックが出る。入っていないユニットは `LoadState=not-found` と出るので、「止まっている」と「ない」を区別できる（ssh2incus を使わない構成では `not-found` になる）
-- **前提**: `admin_user` の sudo がパスワード必須であること。Raspberry Pi OS の既定で NOPASSWD（`/etc/sudoers.d/010_pi-nopasswd` など）になっている場合は、先に外す。確かめ方は、ラズパイで `sudo -k; sudo -n true` が失敗すれば、パスワード必須
+- **前提**: `admin_user` の sudo がパスワード必須であること。Raspberry Pi OS の既定で NOPASSWD（`/etc/sudoers.d/010_pi-nopasswd` など）になっている場合は、プレイブックの `base` が外す（外せない構成なら中止する。詳しくは「sudo をパスワード必須にする」）。確かめ方は、ラズパイで `sudo -k; sudo -n true` が失敗すれば、パスワード必須
 - **worktree**: ラッパーは、worktree の有無にかかわらず常にメインのチェックアウトの `inventory.yml`（隣の `group_vars/all.yml` も一緒に読まれる）だけを使う（worktree 側を優先しない）。`inventory.yml`・`group_vars/all.yml`・`group_vars/all.yaml`・`group_vars/all.json`・`group_vars/all`（拡張子なし）・`group_vars/all/`・`host_vars/` は、エージェントの Read・Edit・Write を deny している（`group_vars/all.example.yml` は対象外）。グループ名のファイル（`group_vars/<グループ名>.yml`）や play・ロールの vars にも接続変数を書かない（④ のレビューで見る）
 - **変更を人の手に限る**: `scripts/pi-check.sh`・`scripts/pi-status.sh`・`scripts/lib/`・`scripts/keychain-become-pass.sh`・`ansible.cfg` は、エージェント（`implementer` を含む）が Edit・Write しない（deny）。変更はユーザーが手で行う。ラッパーや `ansible.cfg` を書き換えられると、固定した `--check` やパスワードの取り出し口の絞り込みが外れるため
-- **check モードで実機に残るもの**: 通常、実際に実行されるのは、ファクト収集と `check_mode: false` の読み取り（Zabbly の鍵の取得（GET）と `gpg --show-keys` を含む）だけ（例外は下の「守りの性質」）。ラズパイに残るのは `~/.ansible/tmp` の一時ファイルとログ程度。play は become で root として動くため、一度も反映していないホストでは、`gpg --show-keys` がドライランだけで `/root/.gnupg` を作ることがある（鍵リングへの取り込みはしない。反映済みのホストでは以前の実行ですでにある）
+- **check モードで実機に残るもの**: 通常、実際に実行されるのは、ファクト収集と `check_mode: false` の読み取り（Zabbly の鍵の取得（GET）と `gpg --show-keys` を含む）だけ（例外は下の「守りの性質」）。ラズパイに残るのは `~/.ansible/tmp` の一時ファイルとログ程度。sudo の確認（上の「sudo をパスワード必須にする」の「check モード」）も実行され、認証ログに残る。play は become で root として動くため、一度も反映していないホストでは、`gpg --show-keys` がドライランだけで `/root/.gnupg` を作ることがある（鍵リングへの取り込みはしない。反映済みのホストでは以前の実行ですでにある）
 - **守りの性質（境界ではない）**: check モードでも実行されるものがある（`check_mode: false` のタスク、`delegate_to: localhost`・`local_action`・`connection: local`、`lookup('pipe')`、コレクションのコード）。そのため `pi-check.sh` は「うっかり反映しない」ための仕組みで、乗っ取られたエージェントに対する境界ではない。また、`ansible_host`・`ansible_ssh_*`・`ansible_connection`・`ansible_become_*` などの接続変数を playbook・ロール・group_vars（グループ名のファイルを含む）に書けば、接続先やパスワードの送り先を変えられる。このため、`pi-check.sh` は ④ でレビュー済みの差分にだけ流す。`security-reviewer` は、これらが増えていないかを見る
 - **deny の限界**: deny は Claude が実行するコマンドの先頭一致で、スクリプトの内部の呼び出しには効かない
 - **残る弱点**: 次は設定では止めきれない

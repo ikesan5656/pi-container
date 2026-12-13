@@ -132,6 +132,7 @@ Issue 対応を含むすべての作業で、計画（Issue 対応では①要�
 - **`incus` ロール**: 署名鍵を取得して指紋（assert に直書き）を確かめ、一致したときだけ鍵を置いて Zabbly の apt リポジトリを足し、`incus_package`（`incus-base` はコンテナのみ、`incus` は VM も）と `incus-ui-canonical` を入れる。default プロファイルの cloud-init vendor-data（`instance_*` の値でユーザー・SSH 鍵・タイムゾーン・ロケール）が効くのは `images:.../cloud` のイメージだけ
 - **`ssh2incus` ロール**: `ssh2incus_deb_url` が空なら丸ごと飛ばす
 - **ラズパイ本体に Docker を入れない**: iptables を自分で書き、ufw を通らずにポートが届くため。コンテナは Incus のインスタンスの中で動かす（理由は `docs/architecture.md`）
+- **sudo はパスワード必須**: `base` が、`/etc/sudoers.d/` の `admin_user` の NOPASSWD の行だけを消す（行だけを消し、ほかのユーザーの行と `/etc/sudoers` 本体は書き換えない）。外す前に、パスワードの状態・`sudo` グループ・`-K` のパスワード（su で確認）を確かめ、本体やグループ指定など自動で直すと危ない NOPASSWD があれば中止する。外したあとに、root で `sudo -n -l -U <admin_user>` の出力に `NOPASSWD`・`!authenticate`・`exempt_group` が残っていないことと、`admin_user` として実際に `sudo -k -n true` を試してパスワードを求められることも確かめる。変数での切り替えはなく、反映は初回から `-K` が必須。下の「秘密の値はファイルに書かない」の `NOPASSWD` にしない方針と同じ向き
 - **秘密の値はファイルに書かない**: `tailscale_authkey` は `lookup('env', 'TS_AUTHKEY')` で読み、使うタスクには `no_log: true` を付ける。sudo パスワードもファイルに書かず、キーチェーンからラッパーの中だけで `--become-password-file` に渡す（`ansible.cfg` には書かず、`NOPASSWD` にもしない）
 
 ### 現状と方針の差

@@ -1,0 +1,243 @@
+---
+# admin_user の sudo をパスワード必須にする（/etc/sudoers.d の NOPASSWD の行を消す）。
+# 外す前に前提（パスワード・sudo グループ・-K のパスワード）を確かめ、外したあとに
+# パスワードなしで sudo できないことを確かめる。/etc/sudoers 本体は書き換えない。
+# 正規表現は YAML の単一引用符で書く（バックスラッシュをそのまま渡すため）。
+- name: sudoers の検出用の正規表現を定める
+  ansible.builtin.set_fact:
+    # sudoers.d で sudo が読むファイル名（「.」を含む・「~」で終わる名前を除く）
+    base_sudo_file_pattern: '^[^.]*[^.~]$'
+    # 消す対象: ユーザー欄が admin_user だけの NOPASSWD の行（コメント行・前方一致の別ユーザーは除く）
+    base_sudo_admin_regex: '^\s*{{ admin_user | regex_escape }}\s+\S.*\bNOPASSWD\s*:'
+    # 自動では外せないもの: グループ・netgroup・ALL／別名・uid・ユーザーの列挙の NOPASSWD、
+    # 認証を飛ばす／別のパスワードを求める Defaults（rootpw などの否定形「!rootpw」は無害なので除く）
+    base_sudo_unsafe_regex: '^\s*(?:Defaults\S*\s.*(?:!\s*authenticate\b|(?<![!\w])(?:rootpw|targetpw|runaspw|exempt_group)\b)|(?:[%+A-Z]|#\d|[^\s#,]+\s*,)\S*\s.*\bNOPASSWD\s*:)'  # noqa: yaml[line-length]
+    # 本体に残っていたら中止するもの（コメント行は除く）
+    base_sudo_main_regex: '(?m)^[^#\n]*(?:\bNOPASSWD\s*:|!\s*authenticate\b|(?<![!\w])(?:rootpw|targetpw|runaspw|exempt_group)\b)'
+    base_sudo_include_regex: '(?m)^\s*[#@]include(?:dir)?\s+(\S+)'
+    # sudoers.d のファイルの中の include（find は 1 行ずつ re.match なので (?m) は付けない）
+    base_sudo_dir_include_regex: '^\s*[#@]include(?:dir)?\s+\S'
+    # Debian の既定の sudo グループの行
+    base_sudo_group_regex: '(?m)^\s*%sudo\s+ALL\s*=\s*\(ALL(?:\s*:\s*ALL)?\)\s*ALL\s*$'
+
+# find の contains は、ファイルを 1 行ずつ re.match で照合する（行頭から）。
+# patterns は、sudo が読まない名前（「.」を含む・「~」で終わる）を除く。
+- name: sudoers.d の admin_user の NOPASSWD を探す
+  ansible.builtin.find:
+    paths: /etc/sudoers.d
+    file_type: file
+    use_regex: true
+    patterns: "{{ base_sudo_file_pattern }}"
+    contains: "{{ base_sudo_admin_regex }}"
+  register: base_sudo_nopasswd_files
+
+- name: sudoers.d に自動で外せない設定がないか探す
+  ansible.builtin.find:
+    paths: /etc/sudoers.d
+    file_type: file
+    use_regex: true
+    patterns: "{{ base_sudo_file_pattern }}"
+    contains: "{{ base_sudo_unsafe_regex }}"
+  register: base_sudo_unsafe_files
+
+- name: sudoers.d のファイルが include を持っていないか探す
+  ansible.builtin.find:
+    paths: /etc/sudoers.d
+    file_type: file
+    use_regex: true
+    patterns: "{{ base_sudo_file_pattern }}"
+    contains: "{{ base_sudo_dir_include_regex }}"
+  register: base_sudo_include_files
+
+- name: sudoers.d にシンボリックリンクがないか探す
+  ansible.builtin.find:
+    paths: /etc/sudoers.d
+    file_type: link
+    use_regex: true
+    patterns: "{{ base_sudo_file_pattern }}"
+  register: base_sudo_link_files
+
+- name: /etc/sudoers 本体を読む
+  ansible.builtin.slurp:
+    src: /etc/sudoers
+  register: base_sudoers_main
+
+- name: 本体と sudoers.d に、パスワードなしの経路があれば中止
+  ansible.builtin.assert:
+    that:
+      - base_sudoers_main.content | b64decode is not regex(base_sudo_main_regex)
+      - (base_sudoers_main.content | b64decode | regex_findall(base_sudo_include_regex) | unique | difference(['/etc/sudoers.d'])) | length == 0
+      - base_sudo_unsafe_files.matched == 0
+      - base_sudo_include_files.matched == 0
+      - base_sudo_link_files.matched == 0
+    quiet: true
+    fail_msg: >-
+      sudo をパスワード必須にできない設定があるため中止します。
+      /etc/sudoers 本体の NOPASSWD・!authenticate・rootpw・targetpw・runaspw・exempt_group、/etc/sudoers.d 以外の include、
+      sudoers.d のグループ指定などの NOPASSWD・Defaults、sudoers.d のファイルの中の include、
+      sudoers.d のシンボリックリンクのいずれかです。
+      sudoers.d の該当ファイル（自動で外せない設定）: {{ base_sudo_unsafe_files.files | map(attribute='path') | join(', ') | default('なし', true) }}。
+      sudoers.d の該当ファイル（include を持つ）: {{ base_sudo_include_files.files | map(attribute='path') | join(', ') | default('なし', true) }}。
+      sudoers.d の該当のシンボリックリンク: {{ base_sudo_link_files.files | map(attribute='path') | join(', ') | default('なし', true) }}。
+      本体や sudoers.d のファイルの該当行は、本体を書き換えないので、sudo visudo（sudoers.d のファイルなら sudo visudo -f <ファイル>）で
+      該当行を消してから流し直してください。
+      sudoers.d のシンボリックリンクは、リンクを実体のファイルに置き換えるか、消してから流し直してください。
+
+# 外す前の確認（外す行があるときだけ）
+- name: admin_user のパスワードの状態を読む
+  ansible.builtin.command:
+    argv: [passwd, -S, "{{ admin_user }}"]
+  check_mode: false
+  changed_when: false
+  register: base_passwd_status
+  when: base_sudo_nopasswd_files.matched > 0
+
+- name: sudo グループを読む
+  ansible.builtin.getent:
+    database: group
+    key: sudo
+  when: base_sudo_nopasswd_files.matched > 0
+
+- name: admin_user のパスワードが設定済みでなければ中止
+  ansible.builtin.assert:
+    that: (base_passwd_status.stdout.split() + ['', ''])[1] == 'P'
+    quiet: true
+    fail_msg: >-
+      {{ admin_user }} のパスワードが設定されていません（passwd -S の状態: {{ base_passwd_status.stdout }}）。
+      このまま NOPASSWD を外すと sudo できなくなるため中止します。
+      先に sudo passwd {{ admin_user }} でパスワードを設定してください。
+  when: base_sudo_nopasswd_files.matched > 0
+
+- name: admin_user が sudo グループにいなければ中止
+  ansible.builtin.assert:
+    that: admin_user in ansible_facts.getent_group.sudo[2].split(',')
+    quiet: true
+    fail_msg: >-
+      {{ admin_user }} が sudo グループにいません。
+      このまま NOPASSWD を外すと sudo できなくなるため中止します。
+      先に sudo usermod -aG sudo {{ admin_user }} で追加してください。
+  when: base_sudo_nopasswd_files.matched > 0
+
+- name: sudo グループの既定の行がなければ中止
+  ansible.builtin.assert:
+    that: base_sudoers_main.content | b64decode is regex(base_sudo_group_regex)
+    quiet: true
+    fail_msg: >-
+      /etc/sudoers に sudo グループの既定の行（%sudo ALL=(ALL:ALL) ALL）がありません。
+      このまま NOPASSWD を外すと sudo できなくなるため中止します。
+      sudo visudo で Debian の既定の行を戻してください。
+  when: base_sudo_nopasswd_files.matched > 0
+
+- name: SSH で接続しているユーザーを読む（su の確認の前提）
+  ansible.builtin.command: id -un
+  become: false
+  check_mode: false
+  changed_when: false
+  register: base_sudo_login_user
+  when: base_sudo_nopasswd_files.matched > 0
+
+- name: 接続ユーザーが admin_user と違えば中止（su の確認の前提）
+  ansible.builtin.assert:
+    that: base_sudo_login_user.stdout == admin_user
+    quiet: true
+    fail_msg: >-
+      NOPASSWD を外す前の -K のパスワードの確認は、admin_user（{{ admin_user }}）で接続している前提です
+      （いまの接続ユーザー: {{ base_sudo_login_user.stdout }}）。
+      admin_user で接続して流し直してください。sudoers はまだ変えていません。
+  when: base_sudo_nopasswd_files.matched > 0
+
+# su は、接続ユーザーと同じユーザーへでも実行され、パスワードを聞かれる。
+# Ansible は -K（--become-password-file）の値を渡す。sudo も同じパスワードで認証するので、
+# 外したあとに sudo が通るかを前もって確かめられる。
+- name: -K のパスワードで sudo できるか確かめる
+  when: base_sudo_nopasswd_files.matched > 0
+  block:
+    - name: admin_user へ su して -K のパスワードを確かめる
+      ansible.builtin.command: "true"
+      become: true
+      become_method: ansible.builtin.su
+      become_user: "{{ admin_user }}"
+      check_mode: false
+      changed_when: false
+  rescue:
+    - name: -K がない・パスワードが違うので中止
+      ansible.builtin.fail:
+        msg: >-
+          {{ admin_user }} のパスワードで su できませんでした。
+          -K を付けて {{ admin_user }} のログインパスワードで流し直してください。
+          sudoers はまだ変えていません。
+
+- name: admin_user の NOPASSWD の行を消す
+  ansible.builtin.lineinfile:
+    path: "{{ item }}"
+    regexp: "{{ base_sudo_admin_regex }}"
+    state: absent
+    validate: /usr/sbin/visudo -cf %s
+  loop: "{{ base_sudo_nopasswd_files.files | map(attribute='path') | list }}"
+
+- name: sudoers 全体を検証
+  ansible.builtin.command:
+    argv: [/usr/sbin/visudo, -c]
+  check_mode: false
+  changed_when: false
+
+# check モードでは行が消えないので、外す行があるときは確かめない。
+# root で sudo -l -U を読み、admin_user にパスワードなしの経路が残っていないか見る
+# （出力に NOPASSWD の行、Matching Defaults の !authenticate・exempt_group が出る）。
+- name: admin_user の sudo の権限を読む
+  ansible.builtin.command:
+    argv: [/usr/bin/sudo, -n, -l, -U, "{{ admin_user }}"]
+  environment:
+    LC_ALL: C
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: base_sudo_nopass_check
+  when: not ansible_check_mode or base_sudo_nopasswd_files.matched == 0
+
+- name: sudo -l -U が成功しなければ中止
+  ansible.builtin.assert:
+    that: base_sudo_nopass_check.rc == 0
+    quiet: true
+    fail_msg: >-
+      sudo -l -U {{ admin_user }} が失敗しました（rc={{ base_sudo_nopass_check.rc }}、
+      出力: {{ base_sudo_nopass_check.stdout }} {{ base_sudo_nopass_check.stderr }}）。
+      {{ admin_user }} に sudo の権限があるか確認してください。
+  when: not ansible_check_mode or base_sudo_nopasswd_files.matched == 0
+
+- name: パスワードなしで sudo できる経路が残っていれば中止
+  ansible.builtin.assert:
+    that: base_sudo_nopass_check.stdout is not regex('(?i)NOPASSWD|!\s*authenticate|exempt_group')
+    quiet: true
+    fail_msg: >-
+      {{ admin_user }} がパスワードなしで sudo できる経路が残っています
+      （このプレイブックが消すのは sudoers.d の {{ admin_user }} の行だけです）。
+      sudo -l -U {{ admin_user }} で確認し、手で直してから流し直してください。
+  when: not ansible_check_mode or base_sudo_nopasswd_files.matched == 0
+
+# admin_user として、sudoers の判定でパスワードを求められることを、キャッシュを使わずに実際に確かめる。
+# runuser は root から admin_user に切り替える（接続ユーザーに依存しない。パスワード不要）。
+# -n なので、パスワードが要れば tty なしでも「sudo: a password is required」で rc 1 になる。
+- name: admin_user としてパスワードなしで sudo できないか試す
+  ansible.builtin.command:
+    argv: [/usr/sbin/runuser, -u, "{{ admin_user }}", --, /usr/bin/sudo, -k, -n, "true"]
+  environment:
+    LC_ALL: C
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: base_sudo_runuser_check
+  when: not ansible_check_mode or base_sudo_nopasswd_files.matched == 0
+
+- name: admin_user がパスワードなしで sudo できれば中止
+  ansible.builtin.assert:
+    that:
+      - base_sudo_runuser_check.rc == 1
+      - "'password is required' in base_sudo_runuser_check.stderr"
+    quiet: true
+    fail_msg: >-
+      {{ admin_user }} がパスワードなしで sudo できる、または確認自体に失敗しました
+      （rc={{ base_sudo_runuser_check.rc }}、stderr: {{ base_sudo_runuser_check.stderr }}）。
+      rc と stderr を確認し、パスワードなしで通っているなら sudo -l -U {{ admin_user }} で残っている経路を確認して、
+      手で直してから流し直してください。
+  when: not ansible_check_mode or base_sudo_nopasswd_files.matched == 0
