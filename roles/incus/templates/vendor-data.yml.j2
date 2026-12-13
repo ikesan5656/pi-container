@@ -1,5 +1,17 @@
+{# docker-user-data.yml.j2 とトップレベルのキーを重ねないこと（user-data と vendor-data はキー単位で user-data が勝つ）。このコメントは描画されない。
+   ロケールは write_files で /etc/locale.gen に追記して生成する。cloud-init の locale: は
+   locale-gen <ロケール> を呼ぶが、Debian の locale-gen は引数を無視して /etc/locale.gen の
+   コメントを外した行だけを生成するため、locale: だけでは何も生成されず失敗する。
+   上書き（append なし）にしないこと（en_US など、ほかの行が消える）。 #}
 #cloud-config
 locale: {{ locale }}
+{% if locale != 'C.UTF-8' %}
+write_files:
+  - path: /etc/locale.gen
+    append: true
+    permissions: '0644'
+    content: {{ ('\n' ~ locale ~ ' UTF-8\n') | to_json }}
+{% endif %}
 timezone: {{ timezone }}
 ssh_pwauth: false
 disable_root: true

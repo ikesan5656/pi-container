@@ -70,7 +70,7 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - **su で確かめる理由**: `-K` のパスワードが正しいかを、外す前に確かめる。NOPASSWD が効いている間は、sudo ではパスワードの正否が分からない。一般ユーザーが自分に su するとパスワードを聞かれ、Ansible が `-K` の値を渡す。sudo も同じパスワードで認証するので、外したあとに sudo が通るかを前もって確かめられる。接続ユーザーが `admin_user` であることが前提（違えば中止する。`ssh_lockout_check: false` でも確かめる）。付け忘れ・誤りなら、sudoers を変えずに中止する
 - **後続の become が失敗しない根拠**: Ansible の sudo の become は、パスワードがあると `-n` を外してプロンプトつきで起動し、聞かれたらパスワードを渡す。sudo は起動のたびに sudoers を読み直すので、外した次のタスクからパスワードを聞かれ、Ansible が答える。認証のキャッシュ（Debian は `timestamp_type=tty`）には頼らない。handler も同じ
 - **check モード**: 読み取り（探索・`getent`・`slurp`）はそのまま動き、`passwd -S`・`id -un`・su の確認・`visudo`・`sudo -n -l -U`・`runuser ... sudo -k -n true` は `check_mode: false` で実行する。消える行は diff に出る。外したあとの確認は、行が残っている check の間は飛ばす
-- **cloud-init の書き戻し**: cloud-init の `users-groups` は per-instance で、インスタンスの ID が変わらない限り再実行されない。再実行されて行が足し直されても、書き戻されてから次の反映までは NOPASSWD が残り、次の反映で再び外れる。cloud-init を止めることは範囲外とする
+- **cloud-init の書き戻し**: cloud-init の `users-groups` は per-instance で、インスタンスの ID が変わらない限り再実行されない（ラズパイ本体の cloud-init の話。Incus のインスタンスは「既存のインスタンスへの影響」を参照）。再実行されて行が足し直されても、書き戻されてから次の反映までは NOPASSWD が残り、次の反映で再び外れる。cloud-init を止めることは範囲外とする
 - **範囲外**: `incus-admin` グループ（root 相当）経由の経路は、sudo をパスワード必須にしても残る（残す理由は「エージェントによる実機の確認」の「残る弱点」の `incus-admin` を参照。`docker` グループはラズパイ本体の Docker を外したので対象外）。この確認は認証ログに記録が残る（su、`sudo -n -l -U`、`runuser ... sudo -k -n true` の実行）
 
 ### check モードで動く
@@ -109,6 +109,23 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
   - Recommends でだけ入るものは、今のところ明示して足していない。理由は、Pi OS Lite にもとからある（openssh-client・dbus・procps・systemd-timesyncd・gpg など）、先に動く `base` ロールの ufw が入れる（iptables）、使わない機能のもの（sshfs。`incus file mount` 用）のどれかだから。要るものが見つかったら、apt の `name` に明示して足す
 - default プロファイルの cloud-init vendor-data で、インスタンスの初期ユーザー・SSH 鍵・タイムゾーン・ロケールを決める。効くのは `images:.../cloud` のイメージだけ
 
+#### ロケール
+
+- **原因**: `images:debian/13/cloud` で vendor-data の `locale: ja_JP.UTF-8` が失敗していた（#4 から。docker の有無に関係なく、新規の全インスタンス）。cloud-init は `locale-gen ja_JP.UTF-8` → `update-locale` を実行するが、Debian の locale-gen は引数を無視し、`/etc/locale.gen` のコメントを外した行だけを生成する。何も生成されないので、update-locale が exit 255 になる
+- **`write_files`（append）で追記する**: vendor-data の `write_files` で `/etc/locale.gen` の末尾に `<locale> UTF-8` を追記する。write_files は init 段階で動き、locale（config 段階）より先に済む。once-per-instance（そのインスタンスの初回だけ動く。ただし下の「既存のインスタンスへの影響」のとおり、instance-id が作り直されると既存でも再び動く）で、シェルを使わない
+- **`C.UTF-8` のときは追記しない**: `C.UTF-8` は glibc 内蔵で生成が要らない
+- **採らなかった案**: bootcmd（起動のたびに動くので、vendor-data を変えていなくても既存のインスタンスの起動で毎回動き、once-per-instance より影響が広い）、`/etc/locale.gen` の上書き（en_US などの行が消える）、`locale_configfile`（生成に関係しない）、`locales-all`（user-data の `packages` に負ける）
+- **入力の検証**: ロールの先頭の assert で、`locale` を `言語_地域.UTF-8`（@修飾可）か `C.UTF-8` に限る。`ja_JP.utf8`・`en_US` などは中止する（追記する行が、`/etc/locale.gen` の書式として正しくなくなるため。vendor-data（YAML）への注入も防ぐ。改行・引用符・`:` を通さない）
+- **check モード**: default プロファイルの cloud-init を書き換える予定は、check モードだけ動く debug で changed として見せる
+- **既存のインスタンスへの影響**: 反映済みのラズパイでは、default プロファイルの vendor-data が 1 回書き換わる。実機で確かめたところ、このとき Incus は default を使う既存のインスタンスの `volatile.cloud-init.instance-id` を作り直した。そのため既存のインスタンスも、次の再起動で cloud-init に初回扱いされ、once-per-instance のモジュールがもう一度動く
+  - users: `instance_user`・`instance_ssh_keys`・NOPASSWD の sudo が付け直される（持ち主が中で消した鍵も戻る）。cloud-init は `authorized_keys` に追記するだけで行を消さないので、`instance_ssh_keys` から外した鍵は既存のインスタンスの `authorized_keys` からは消えない。鍵の失効は各インスタンスの中で `~/.ssh/authorized_keys` から消して行い、vendor-data を変えて反映し再起動したあと（ラズパイの再起動を含む。`boot.autostart` で上がる）は、消した鍵と `/etc/sudoers.d/90-cloud-init-users`（NOPASSWD）が戻っていないかを確かめ、戻っていれば消し直す
+  - ssh（`ssh_deletekeys` 既定で有効）: SSH のホスト鍵が作り直される。接続の経路によっては、鍵の不一致の警告が出る（ssh2incus 経由の挙動は断定しない）。指紋は `incus exec` で確かめてから受け入れる（`known_hosts` の行は、警告の指紋とインスタンスの `ssh_host_ed25519_key.pub` の指紋が一致したときだけ消す。手順は README）
+  - user-data（`docker: true`）の packages・runcmd がもう一度動く（害はない）
+  - write_files で `/etc/locale.gen` に、vendor-data を変えて反映し再起動するたびに同じ行が 1 行ずつ増える（害はない）
+  - これは locale の修正に限らず、#4 からある「vendor-data を描画結果と比べて設定する」仕組みの性質で、`instance_user`・`instance_ssh_keys`・`timezone`・`locale` を変えて反映するたびに起きる。ドライランでは、check モードだけ動く debug（タスク名「default プロファイルの cloud-init を書き換える予定（check モード）」）が警告する
+  - 対策（ホスト鍵を保つなど。ただし保つと `incus copy` したインスタンスが同じ鍵を持つなど、比べる点がある）は、別の Issue（#20）で設計する
+  - 新しい設定が最初から効くのは新しいインスタンス（`incus copy`・`rebuild` も新しい扱い）。修正前に作ったインスタンスの直し方は README の「失敗したとき」
+
 ### 変数で作るインスタンス
 
 `incus_instances`（既定は空）に書いたインスタンスを、`incus` ロールの末尾で作る。
@@ -117,6 +134,7 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - **`incus` ロールに入れ、順番を変えない**: Incus・default プロファイル・cloud-init の設定が済んだ後でないと作れない。新しいロールにしても `site.yml` の順番に依存が増えるだけなので、ロールの末尾に `import_tasks` で置く。作成は `firewall` より前に行うが、SSH・ufw・Tailscale の設定は変えないのでロックアウトには関係しない。ufw の送信の既定は allow で、初回は ufw が無効、有効化後も `incusbr0` の許可が先に入るため、イメージの取得・DHCP には影響しない
 - **入力の検証をロールの先頭に置く**: 書き間違い（知らない項目、名前の規則違反、引用符なしの真偽値、`config` と専用の項目の重なりなど）は、Zabbly の鍵の取得やパッケージの導入より前に assert で止める。作る途中で止まって、中途半端に作られたまま `firewall` に進めなくなるのを避けるため。assert は check モードでも実行される。`incus_instances` は既存の `all.yml` にないことがあるので、`default([], true)` で読む
 - **既存に反映しない**: 作り直す・設定を変える・起動する・一覧から消して削除する、のどれもしない。データを失う操作をプレイブックの再実行で起こさないため。変えたいときは `incus` コマンドか WebUI で行う
+- **例外（default プロファイルの vendor-data）**: プレイブックはインスタンスの設定を直接は変えないが、default プロファイルの vendor-data を変えると、Incus が default を使う既存のインスタンスの instance-id を作り直し、次の再起動で cloud-init がやり直しになる（鍵・sudo の付け直し、ホスト鍵の作り直しなど。詳しくは「ロケール」の「既存のインスタンスへの影響」）。ドライランの debug で警告する。対策は別の Issue（#20）で扱う
 - **重なりを中止する**: `cpu`・`memory`・`autostart` と、`config` の `limits.cpu`・`limits.memory`・`boot.autostart` の両方があると、どちらが効くかがわかりにくい。専用の項目を明示していて `config` にも同じキーがあれば中止する（`autostart` を省いたときは `config` の `boot.autostart` を使い、既定の true を足さない）
 - **真偽値を受け付けない**: YAML の `true` は文字列化されると `"True"` になり、Incus が受け付けない。`config` の値の引用符なしの真偽値は中止し、`"true"` と書くよう案内する（`autostart` は専用の項目の中で `true`・`false` に変換する）
 - **`no_log` は付けない**: 付けると `incus launch` のエラーが見えなくなる。代わりに、`loop_control.label` は名前だけにし、`config` に秘密の値を書かないよう README と example に明記する（失敗したときや `-v` を付けたときは、引数が出力に出る）
@@ -128,7 +146,24 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - Docker は iptables（trixie では iptables-nft で、nftables の `ip filter`／`ip nat` テーブル）に DOCKER・DOCKER-USER などのチェーンを書き、FORWARD の既定を DROP にし、`br_netfilter` を読み込む。公開したポートが ufw を通らずに届くので、ufw の「受信は既定で拒否」という前提が崩れる。Incus の転送やブリッジ内の通信を止めるおそれもある（実機では未確認）
 - `docker` グループも root 相当
 - プレイブックの外で入れてあったものは、README の手順で 1 回だけ手で外し、プレイブックでは扱わない（外すタスクも、入っていないかの assert も置かない）。データの削除を伴う一度きりの作業で、毎回の反映に足すと、check モードでの扱いが難しくなり、誤って消す危険も増えるため
-- コンテナが要るときは、Incus のインスタンスの中で Docker を動かす（#5 を参照）
+- コンテナが要るときは、Incus のインスタンスの中で Docker を動かす（下の「インスタンスの中の Docker」を参照）
+
+### インスタンスの中の Docker
+
+`incus_instances` の `docker: true`（既定 false）で、新しく作るインスタンスの中に Docker を入れる。
+
+- **cloud-init の user-data で入れる**: `incus launch` の引数（`--config cloud-init.user-data=...`）を足すだけで、check モードの扱いも冪等性（まだないものだけ作る）も変わらない。`incus exec` で後から入れる方法は、インスタンスの起動・ネットワークを待つ手順が要り、check モードでも扱いにくい。内容は `roles/incus/templates/docker-user-data.yml.j2`（`package_update: true`、`packages`、`runcmd`。`users:` は書かない）
+- **Debian 公式の `docker.io`・`docker-compose` を使う**: 新しい取得元（apt リポジトリ）や署名鍵を足さずに済む。Docker 公式リポジトリは使わない
+- **user-data と vendor-data はキーを重ねない**: default プロファイルの vendor-data と、インスタンスの user-data は、トップレベルのキー単位でマージされ、user-data が勝つ。vendor-data が `users:` や `write_files`（ロケールの追記）などを使うので、user-data には `users:` を書かず、`instance_user` の `docker` グループへの追加は `runcmd` で行う。同じ理由で、`config` に `cloud-init.user-data` を同時に書くと中止する。`image` は名前が `/cloud` で終わるものだけ許す（それ以外は cloud-init が動かないので中止する）
+- **`security.nesting=true` は container にだけ自動で付ける**: コンテナの中で Docker（runc）が名前空間・cgroup を作るために要る。`config` に `security.nesting` があれば重ねず、小文字の `"true"` 以外（`"True"` など）なら中止する。この中止は `docker: true` の container のときだけ。同じく `docker: true` のときは、`config` の `security.privileged` を「書かない」か小文字の `"false"` だけ許し、それ以外（`"true"`・`"1"`・`"yes"`・`"on"`・数値の `1`・`"True"` など）はすべて中止する（特権コンテナで nesting を付けて Docker を動かすと、隔離がほぼなくなるため）。確認するのは `config` だけで、`profiles` に付けたプロファイルの `security.privileged`・`raw.lxc` などは確認しない。`docker: true` には特権のプロファイルを付けない。VM は別のカーネルなので付けない（user-data だけ）。`security.syscalls.intercept.mknod`・`setxattr` は付けない。隔離をさらに弱めるうえ、hello-world と compose には要らない
+- **Docker 用のプロファイルは作らず、default も変えない**: プロファイルを変えると、それを使う既存のインスタンスにすぐ反映され、「既存に触れない」に反する
+- **ラズパイ本体の ufw は回避されない（設計上。実機では未確認）**: インスタンスの中の Docker の iptables は、インスタンスのネットワーク名前空間の中にとどまり、本体の ufw（nftables）のルールは書き換えない。本体に Docker を入れない理由（上）は、この点では当てはまらない
+- **ただし「Tailscale 経由でだけ入れる」はインスタンスの中のサービスには成り立たない**: Docker で公開したポート（`-p 8080:80` など）は、インスタンスの incusbr0 側の IP で待ち受けるので、ラズパイ本体とほかのインスタンスから届く。さらに、既存の ufw の転送のルール（incusbr0 への転送を送信元を絞らずに許可する `route allow out on incusbr0`）のため、Incus のサブネットへの経路を足した LAN の端末からも届く。ufw の転送ルールの見直し（incusbr0 への転送を LAN から許さないように絞ること）は #6 で扱う
+- **cloud-init の完了は待たない**: vendor-data も待っていない。Pi では数分かかり、待つと反映が長くなる。`degraded` などで誤って止めると、`firewall` まで進まず ufw が無効のまま残る。確認は README の手順で、ユーザーが行う
+- **`docker` グループ**: インスタンスの中では root 相当。default プロファイル（既定）の vendor-data で作ったユーザーは、もともと NOPASSWD の sudo を持つので、権限は増えない。default を含めないプロファイルで、sudo なしの同名ユーザーを作った場合は、`docker` グループでインスタンス内の root 相当になる
+- **Compose と Storage Driver は実機で確認済み**: Docker Compose 2.26.1 で `docker compose version` と `docker-compose version` の両方が通る（README は `docker compose` を案内）。dir プールの入れ子でも Storage Driver は overlay2 だった（`docker run --rm hello-world` も成功、`security.nesting` は true、`instance_user` は `docker` グループ）。環境によって vfs になれば、容量・書き込みが増える
+- **作成後の管理**: 作ったあとに Ansible でコンテナの中を管理し続けること（`docker: true` のコンテナを作ったあとも Docker が使える状態にそろえる、既存のコンテナにも効かせる）は、#19 で扱う。ただし、`security.nesting` などの設定の後付けと再起動はしない
+- Docker で公開したポートを外から届かせる方法は #6 で扱う
 
 ### エージェントによる実機の確認
 

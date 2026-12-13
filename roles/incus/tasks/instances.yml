@@ -30,7 +30,7 @@
 # check モードでは command が skipping になるため、作る予定を changed として見せる
 - name: 作る予定のインスタンス（check モード）
   ansible.builtin.debug:
-    msg: "{{ item.name }} を作成・起動します"
+    msg: "{{ item.name }} を作成・起動します{{ '（Docker を入れます）' if item.docker | default(false) else '' }}"
   loop: "{{ incus_instances_to_create | default([]) }}"
   loop_control:
     label: "{{ item.name }}"
@@ -39,7 +39,7 @@
     - incus_instances | default([], true) | length > 0
     - ansible_check_mode
 
-# no_log は付けない（失敗の原因が見えなくなるため）。config に秘密の値を書かないこと
+# no_log は付けない（失敗の原因が見えなくなるため）。config に秘密の値を書かないこと（docker: true の user-data も引数に入る）
 - name: インスタンスを作成して起動
   ansible.builtin.command:
     argv: >-
@@ -50,6 +50,9 @@
       + (['--config=limits.memory=' ~ item.memory] if item.memory is defined else [])
       + (['--config=boot.autostart=' ~ ('true' if item.autostart | default(true) else 'false')]
       if item.autostart is defined or 'boot.autostart' not in item.config | default({}) else [])
+      + (['--config=security.nesting=true']
+      if item.docker | default(false) and item.type | default('container') == 'container' and 'security.nesting' not in item.config | default({}) else [])
+      + (['--config=cloud-init.user-data=' ~ lookup('template', 'docker-user-data.yml.j2')] if item.docker | default(false) else [])
       + (item.config | default({}) | list | map('regex_replace', '^', '--config=')
       | zip(item.config | default({}) | dict2items | map(attribute='value') | map('string'))
       | map('join', '=') | list)

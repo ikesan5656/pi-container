@@ -93,7 +93,7 @@ WebUI（`incus` のとき）か、ラズパイ上の `incus` コマンドで作�
 incus launch images:debian/13/cloud sandbox0 -c boot.autostart=true
 ```
 
-cloud-init が効くのは `/cloud` 付きのイメージだけです。ユーザー・鍵・タイムゾーンは `group_vars/all.yml` の `instance_*` で決まります。
+cloud-init が効くのは `/cloud` 付きのイメージだけです。ユーザー・鍵・タイムゾーン・ロケールは `group_vars/all.yml` の `instance_*` で決まります。ロケール（`locale`）に書けるのは、`ja_JP.UTF-8` のような `言語_地域.UTF-8`（`sr_RS.UTF-8@latin` のような @修飾も可）か `C.UTF-8` だけで、`ja_JP.utf8`・`en_US` などは反映が中止されます。Debian がサポートするロケールだけ書けます。
 
 ### 変数で作る
 
@@ -118,16 +118,57 @@ incus_instances:
 | `memory`    | 任意 | `limits.memory`。文字列か数値（真偽値は不可）。引用符なしの数値はバイト数として扱われるので、`"1GiB"` のように単位付きの文字列で書く |
 | `autostart` | 任意 | 真偽値。既定 `true`（`boot.autostart`）。省いて `config` に `boot.autostart` があればそれを使う |
 | `profiles`  | 任意 | 空でない文字列の一覧。既定 `[default]`。指定すると default は自動では付かない。default の設定（ルートディスク・ネットワーク・cloud-init）が要るなら default も並べる |
+| `docker`    | 任意 | 真偽値。既定 `false`。`true` なら、新しく作るときだけ中に Docker と Compose（`docker-compose` パッケージ）を入れる（下の「コンテナの中で Docker を動かす」） |
 | `config`    | 任意 | Incus の config キーと値の辞書。値は文字列か数値（空（null）は不可）        |
 
-- **書き間違いは作る前に中止します**：知らない項目、名前の規則違反、名前の重複、VM と `incus-base` の組み合わせなどは、Incus のパッケージを入れる前に止まります。`config` の値に引用符なしの `true`・`false` は書けません（`"true"` と書く）。`cpu`・`memory`・`autostart` を書いたときは、`config` に同じキー（`limits.cpu`・`limits.memory`・`boot.autostart`）を重ねて書けません
-- **既存には反映しません**：すでにあるインスタンスは作り直さず、設定も変えず、止まっていても起動しません。一覧から消しても削除しません。変えたい・消したいときは `incus` コマンドか WebUI で行います
-- **権限を広げる config キーに注意**：`security.privileged`・`raw.lxc`・`raw.apparmor`・`security.syscalls.intercept.*` は、コンテナの隔離を外し、ホスト（ラズパイ）の権限に近づけます。`security.nesting`（コンテナの中で Docker を動かすときなどに使う）も隔離を弱めます。必要なインスタンスだけに、理由をわかったうえで書いてください
+- **書き間違いは作る前に中止します**：知らない項目、名前の規則違反、名前の重複、VM と `incus-base` の組み合わせ、`docker` の型違反（真偽値でない）、`docker: true` と `config` の `cloud-init.user-data` の併用、`docker: true` で `config` の `security.privileged` が「書かない」か小文字の `"false"` 以外であること、`docker: true` の container で `security.nesting` が小文字の `"true"` でないこと、`docker: true` で `image` の名前が `/cloud` で終わらないことなどは、Incus のパッケージを入れる前に止まります。`config` の値に引用符なしの `true`・`false` は書けません（`"true"` と書く）。`cpu`・`memory`・`autostart` を書いたときは、`config` に同じキー（`limits.cpu`・`limits.memory`・`boot.autostart`）を重ねて書けません
+- **既存には反映しません**：すでにあるインスタンスは作り直さず、設定も変えず、止まっていても起動しません。一覧から消しても削除しません。変えたい・消したいときは `incus` コマンドか WebUI で行います。ただし例外があります。vendor-data に関わる変数（`instance_user`・`instance_ssh_keys`・`timezone`・`locale`）を変えて反映すると、default プロファイルの cloud-init の設定が書き換わり、Incus が default を使う既存のインスタンスの instance-id を作り直します。すると、既存のインスタンスも次の再起動で cloud-init に初回扱いされ、次のことが起きます
+  - `instance_user`・`instance_ssh_keys`・NOPASSWD の sudo が付け直されます（インスタンスの中で消した鍵も戻ります）。cloud-init は `authorized_keys` に追記するだけで行を消さないので、`instance_ssh_keys` から外した鍵は、既存のインスタンスの `authorized_keys` からは消えません。鍵を失効させるときは、各インスタンスの中で `~/.ssh/authorized_keys` から消してください。vendor-data を変えて反映し、再起動したあと（ラズパイの再起動を含みます。`boot.autostart` で上がります）は、中で消した鍵と `/etc/sudoers.d/90-cloud-init-users`（NOPASSWD）が戻っていないかを確かめ、戻っていれば消し直してください
+  - SSH のホスト鍵が作り直されます。接続の経路によっては、鍵の不一致の警告が出ます。`known_hosts` の行を消す前に、ラズパイで `incus exec <インスタンス名> -- ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` を実行します。警告に出た鍵の種類（ED25519・ECDSA・RSA）に合わせて `/etc/ssh/ssh_host_<種類>_key.pub` を指定してください（例: ECDSA なら `ssh_host_ecdsa_key.pub`）。警告に出た SHA256 の指紋と一致したときだけ、`ssh-keygen -R <接続先>`（ポート付きで接続しているなら `ssh-keygen -R "[<接続先>]:<ポート>"`）で消して接続し直してください。心当たりがない（vendor-data を反映していない、インスタンスを再起動していない）のに警告が出たら、接続せずに調べてください
+  - `docker: true` のインスタンスでは、Docker のパッケージの導入と設定がもう一度動きます（害はありません）
+  - vendor-data を変えて反映し再起動するたびに、`/etc/locale.gen` に同じ行が 1 行ずつ増えます（害はありません）
+
+  ドライラン（`--check --diff`）では、「default プロファイルの cloud-init を書き換える予定（check モード）」の debug が、この影響を警告します（既存のインスタンスがあるときは、次の再起動で初回扱いになること、反映後に指紋と、消した鍵・NOPASSWD が戻っていないかを確かめることを案内します）。対策（ホスト鍵を保つなど）は別の Issue（#20）で扱います。新しい設定が最初から効くのは新しく作るインスタンスです（`incus copy`・`rebuild` も新しい扱い）
+- **権限を広げる config キーに注意**：`security.privileged`・`raw.lxc`・`raw.apparmor`・`security.syscalls.intercept.*` は、コンテナの隔離を外し、ホスト（ラズパイ）の権限に近づけます。`security.nesting`（コンテナの中で Docker を動かすときなどに使う）も隔離を弱めます（`docker: true` の container には自動で付きます）。必要なインスタンスだけに、理由をわかったうえで書いてください
 - **`config` に秘密の値を書かない**：`environment.*`・`cloud-init.user-data` のパスワードや鍵などは書かないでください。`incus launch` が失敗したときや `-v` を付けたときは、引数（`config` を含む）が出力に出ます（`group_vars/all.yml` にも平文で残ります）
 - **取得元と時間**：イメージは images.linuxcontainers.org から取得します（HTTPS と simplestreams の sha256 で確かめますが、GPG 署名は確かめません）。初回は取得に時間がかかります。`images:` 以外のリモートは、先に手で `incus remote add` してください
-- **cloud-init**：`/cloud` でないイメージでは、`instance_*` のユーザー・鍵・タイムゾーンが効きません。なお、cloud-init で作られるユーザーは、既存の vendor-data の設定で NOPASSWD の sudo を持ちます（`profiles` に default を含むとき（既定）は、変数で作ったコンテナも同じです）
+- **cloud-init**：`/cloud` でないイメージでは、`instance_*` のユーザー・鍵・タイムゾーン・ロケールが効きません。`config` に自分の `cloud-init.user-data` を書いて `write_files` を使うと、vendor-data のロケールの設定（`write_files`）が負けて消え、locale が error になります。なお、cloud-init で作られるユーザーは、既存の vendor-data の設定で NOPASSWD の sudo を持ちます（`profiles` に default を含むとき（既定）は、変数で作ったコンテナも同じです）
 - **初回は一覧を空で反映するのがおすすめ**：`incus_instances` は空のまま反映し、ufw が有効になってから足して、もう一度反映してください。作成が失敗すると `firewall` まで進まず、ufw が無効のまま残るためです。失敗したときは直して流し直せば、残りのインスタンスと以降のロールが適用されます。プロファイルやイメージが見つからないときは、事前には確かめず `incus launch` の失敗で止まります。作れた分は残ります
 - **ドライラン**：`--check --diff` では、作る予定のインスタンスが「作成・起動します」と changed で出ます。2 回目以降は、作成が changed になりません
+
+#### コンテナの中で Docker を動かす
+
+`docker: true` を書くと、新しく作るインスタンスの中に Debian 公式の `docker.io` と `docker-compose`（Compose）を入れます（cloud-init の user-data で、初回起動時に入ります）。ラズパイ本体には Docker を入れません。
+
+```yaml
+incus_instances:
+  - name: app1
+    docker: true
+    memory: "2GiB"
+```
+
+- **新規作成時だけ効きます**：すでにあるインスタンスには入れません（上の「既存には反映しません」と同じ）。入れたいときは、中で手で入れるか、消して作り直してください。作ったあとに Ansible で中を管理し続けること（`docker: true` のコンテナを作ったあとも Docker が使える状態にそろえる、既存のコンテナにも効かせる）は #19 で扱います。ただし、`security.nesting` などの設定の後付けと再起動はしません
+- **Debian 13 の `/cloud` イメージが前提です**（既定のイメージ）。`image` は名前が `/cloud` で終わるものだけ許し、それ以外は中止します。検査するのは名前が `/cloud` で終わるかだけで、Debian 13 以外の `/cloud` イメージ（パッケージ名が違う Ubuntu など）は検査されず、Docker が入らないことがあります
+- **container には `security.nesting=true` が自動で付きます**。`config` に `security.nesting` を書くときは小文字の `"true"` だけ許され（`"True"` などは中止）、重ねて付けません。`config` の `security.privileged` は、書かないか小文字の `"false"` だけ許し、それ以外（`"true"`・`"1"`・`"yes"`・`"on"`・数値の `1`・`"True"` など）はすべて中止します（特権コンテナで nesting を付けて Docker を動かすと、隔離がほぼなくなるため）。VM には付けません。mknod・setxattr の intercept は付けません
+- **プロファイルは確認しません**：確認するのは `config` だけで、`profiles` に付けたプロファイルの `security.privileged`・`raw.lxc` などは確認しません。`docker: true` には特権のプロファイルを付けないでください
+- **`config` の `cloud-init.user-data` とは同時に書けません**（中止します）。ほかの設定を足したいときは、`docker: true` を使わず、自分で user-data を書いてください
+- **cloud-init の完了は待ちません**：作成直後はまだ入れている途中です。Raspberry Pi では数分かかります。確認は次の順で行います
+
+```bash
+incus exec <name> -- cloud-init status --wait
+incus exec <name> -- docker compose version
+incus exec <name> -- docker run --rm hello-world
+incus exec <name> -- docker info | grep 'Storage Driver'
+```
+
+- **Compose のコマンド名**：実機（Docker Compose 2.26.1）で `docker compose version` と `docker-compose version` の両方が通ることを確かめました。`docker compose` を使ってください
+- **Storage Driver**：試し用コンテナで overlay2 になることを確かめました（dir プールの入れ子でも overlay2 でした）。環境によって vfs になったときは、容量・書き込みが増えるので注意してください
+- **`hello-world` の注記**：Docker Hub からイメージを取得し、署名は確かめません。取得するのはインスタンスの中だけで、プレイブックは取得しません
+- **`instance_user` がいれば `docker` グループに入ります**。このグループは中で root 相当です。default プロファイル（既定）の vendor-data で作ったユーザーは、もともと NOPASSWD の sudo を持つので、権限は増えません。default を含めないプロファイルで sudo なしの同名ユーザーを作った場合は、`docker` グループでインスタンス内の root 相当になります
+- **失敗したとき**：まず `incus exec <name> -- cloud-init status --long` で、失敗したモジュールを見ます。ロケールの修正より前に作ったインスタンスで、errors が locale だけなら Docker は入っています。中で `/etc/locale.gen` の該当行のコメントを外し（例：`sudo sed -i 's/^# *\(ja_JP\.UTF-8 UTF-8\)$/\1/' /etc/locale.gen`）、`sudo locale-gen` と `sudo update-locale LANG=ja_JP.UTF-8` を実行すれば済みます（`ja_JP.UTF-8` は `group_vars/all.yml` の `locale` の値に読み替えます。status は error のまま残ります）。パッケージの失敗なら、`cloud-init status` が `error` や `degraded` のとき、中で `sudo apt-get install docker.io docker-compose` を実行し、続けて `sudo usermod -aG docker <instance_user>` も実行します（手でパッケージを入れただけでは、グループへの追加が済んでいないことがあります）。作り直すほうが確実で、作り直してよいなら、`incus delete --force <name>` のあとでプレイブックを流し直します（中のデータは消えます）
+- **ラズパイ本体の ufw は回避されません**（設計上。実機では未確認）：インスタンスの中の Docker の iptables は、インスタンスのネットワーク名前空間の中にとどまり、本体の ufw のルールは書き換えません。ただし、Docker で公開したポート（`-p 8080:80` など）は、インスタンスの incusbr0 側の IP で待ち受けるので、ラズパイ本体とほかのインスタンスから届きます。さらに、既存の ufw の転送のルール（incusbr0 への転送を送信元を絞らずに許可する `route allow out on incusbr0`）のため、Incus のサブネットへの経路を足した LAN の端末からも届きます。「Tailscale 経由でだけ入れる」という前提は、インスタンスの中のサービスには成り立ちません。ufw の転送ルールの見直し（incusbr0 への転送を LAN から許さないように絞ること）は #6 で扱います
+- **イメージの取得は書き込みが多い**ので、SD カードより USB SSD と、十分な電源を使うのが望ましいです
+- Docker で公開したポートを Mac など外から届かせる方法も #6 で扱います
 
 ssh2incus を入れた場合の接続方法：
 

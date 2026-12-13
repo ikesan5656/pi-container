@@ -35,6 +35,11 @@ incus_storage_driver: dir
 #   autostart: boot.autostart。既定 true（config の boot.autostart と同時には書けない。省くと config の値を使う）
 #   profiles:  プロファイルの一覧。既定 [default]。指定すると default は自動では付かない
 #              （ルートディスク・NIC・cloud-init の設定が付かない）。要るなら default も並べる
+#   docker:    true にすると、作成時にコンテナ内へ Docker（docker.io・docker-compose）を入れる（既定 false）。
+#              名前が /cloud で終わるイメージ（既定の images:debian/13/cloud など。Debian の docker.io・docker-compose を入れるので Debian 13 前提）だけで使える。
+#              container には security.nesting=true を自動で付ける（config で変えるなら "true"（小文字）だけ。security.privileged は書かないか小文字の "false" だけ。それ以外は中止）。
+#              確認するのは config だけで、profiles に付けたプロファイルの security.privileged などは確認しない。docker: true には特権のプロファイルを付けない。
+#              新規作成時だけ効き、既存のインスタンスには入らない。config の cloud-init.user-data とは同時に書けない
 #   config:    その他の設定の辞書。値は文字列か数値（空にしない）で、真偽値は "true" のように引用符で囲む
 # 注意: config に秘密の値（environment.*・cloud-init.user-data など）を書かない（失敗したときや -v を付けたときは、引数（config を含む）が出力に出る）
 #       security.privileged・raw.lxc・raw.apparmor・security.nesting などは隔離を弱めるので慎重に
@@ -42,8 +47,7 @@ incus_instances: []
 #  - name: sandbox0
 #    cpu: 2
 #    memory: "1GiB"
-#    config:
-#      security.nesting: "true"
+#    docker: true
 
 # ===== ssh2incus =====
 # GitHub Releases の arm64 .deb のURL。空ならスキップ
@@ -51,8 +55,12 @@ ssh2incus_deb_url: ""
 ssh2incus_port: 2222
 
 # ===== 払い出すインスタンスの初期設定（cloud-init）=====
+# 次の instance_user・instance_ssh_keys・timezone・locale を変えて反映すると、既存のインスタンスも次の再起動で cloud-init が初回扱いになる（README の「既存には反映しません」の例外を参照）。
+# instance_ssh_keys から外した鍵は、既存のインスタンスからは消えない（インスタンスの中で消す）。
 instance_user: pi
 instance_ssh_keys:
   - "ssh-ed25519 AAAA... you@pc"
 timezone: Asia/Tokyo
+# ロケール。書けるのは 言語_地域.UTF-8（ja_JP.UTF-8、sr_RS.UTF-8@latin のように @修飾も可）か C.UTF-8 だけ。
+# それ以外は中止する。インスタンスの /etc/locale.gen に追記して生成するので、Debian がサポートするロケールに限る。
 locale: ja_JP.UTF-8

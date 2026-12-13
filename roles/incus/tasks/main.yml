@@ -8,6 +8,16 @@
     fail_msg: incus_package は incus-base（コンテナのみ・WebUI なし）か incus（VM も・WebUI あり）にしてください。
     quiet: true
 
+# locale は言語_地域.UTF-8（@修飾可）か C.UTF-8 に限る（/etc/locale.gen に追記する値になるため）
+- name: locale の値を確認
+  ansible.builtin.assert:
+    that:
+      - locale is defined
+      - locale is string
+      - locale is match('^(C\\.UTF-8|[a-z]{2,3}_[A-Z]{2}\\.UTF-8(@[a-z]+)?)\\Z')
+    fail_msg: locale は ja_JP.UTF-8 のような 言語_地域.UTF-8 か C.UTF-8 にしてください。
+    quiet: true
+
 # 作るインスタンスの書き間違いは、Incus の導入より前に止める
 - name: 作るインスタンスの一覧を検証
   ansible.builtin.import_tasks: instances_validate.yml
@@ -102,6 +112,24 @@
   failed_when: false
   check_mode: false
 
+- name: default プロファイルの cloud-init を書き換える予定（check モード）
+  ansible.builtin.debug:
+    msg: >-
+      default プロファイルの cloud-init.vendor-data を現在の設定から書き換えます。
+      既存のインスタンスがあるときは、
+      Incus は default を使う既存のインスタンスの cloud-init の instance-id を作り直すので、
+      既存のインスタンスも次の再起動（ラズパイの再起動を含む）で初回扱いになり、
+      ユーザー・SSH 鍵・sudo の付け直しと SSH のホスト鍵の作り直しが起きます。
+      反映後は、ラズパイで incus exec <名前> -- ssh-keygen -lf /etc/ssh/ssh_host_<種類>_key.pub を実行し、
+      警告に出た鍵の種類（ED25519・ECDSA・RSA）のホスト鍵の指紋を確かめ、
+      中で消した鍵と sudo の NOPASSWD が戻っていないか見てください。
+      詳細は README の「既存には反映しません」。
+  changed_when: true
+  when:
+    - ansible_check_mode
+    - incus_vendor_data.stdout | trim != lookup('template', 'vendor-data.yml.j2') | trim
+
+# 注意: 書き換えると既存のインスタンスの instance-id も変わり、次の再起動で cloud-init が初回扱いになる
 - name: default プロファイルに cloud-init を設定
   ansible.builtin.command:
     cmd: incus profile set default cloud-init.vendor-data -
