@@ -1,14 +1,24 @@
 ---
+- name: Tailscale の導入状況を確認
+  ansible.builtin.stat:
+    path: /usr/bin/tailscale
+  register: tailscale_bin
+  check_mode: false
+  changed_when: false
+
+# 導入済みなら取得しない（check モードの get_url は毎回 changed になるため。理由は docs/architecture.md）
 - name: インストールスクリプトを取得
   ansible.builtin.get_url:
     url: https://tailscale.com/install.sh
     dest: /tmp/tailscale-install.sh
     mode: "0755"
+  when: not tailscale_bin.stat.exists
 
 - name: Tailscale をインストール
   ansible.builtin.command: sh /tmp/tailscale-install.sh
   args:
     creates: /usr/bin/tailscale
+  when: not tailscale_bin.stat.exists
 
 - name: ログイン状態を確認
   ansible.builtin.command: tailscale status --json

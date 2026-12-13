@@ -1,21 +1,31 @@
 ---
-- name: Zabbly の署名鍵を取得
-  ansible.builtin.get_url:
+# 鍵は get_url で置かず、読んで指紋を確かめてから配置する（check モードの get_url は毎回 changed になるため。理由は docs/architecture.md）
+- name: Zabbly の署名鍵を取得（読むだけ）
+  ansible.builtin.uri:
     url: https://pkgs.zabbly.com/key.asc
-    dest: /etc/apt/keyrings/zabbly.asc
-    mode: "0644"
+    return_content: true
+  register: incus_zabbly_key_src
+  check_mode: false
+  changed_when: false
 
 - name: 鍵の指紋を取得
-  ansible.builtin.command: gpg --show-keys --with-colons /etc/apt/keyrings/zabbly.asc
+  ansible.builtin.command:
+    cmd: gpg --show-keys --with-colons
+    stdin: "{{ incus_zabbly_key_src.content }}"
   register: incus_zabbly_key
+  check_mode: false
   changed_when: false
-  when: not ansible_check_mode
 
 - name: 指紋が公式の値と一致するか確認
   ansible.builtin.assert:
     that: "'fpr:::::::::4EFC590696CB15B87C73A3AD82CC8797C838DCFD:' in incus_zabbly_key.stdout"
     fail_msg: Zabbly の署名鍵の指紋が一致しません。中止します。
-  when: not ansible_check_mode
+
+- name: Zabbly の署名鍵を配置
+  ansible.builtin.copy:
+    content: "{{ incus_zabbly_key_src.content }}"
+    dest: /etc/apt/keyrings/zabbly.asc
+    mode: "0644"
 
 - name: Zabbly stable リポジトリを追加
   ansible.builtin.template:
