@@ -80,6 +80,30 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - `incus_package` は、メモリの少ない機種（Pi 3B+ / 4）では `incus-base`（コンテナのみ）、Pi 5（8GB 以上）では `incus`（VM も）を選ぶ
 - default プロファイルの cloud-init vendor-data で、インスタンスの初期ユーザー・SSH 鍵・タイムゾーン・ロケールを決める。効くのは `images:.../cloud` のイメージだけ
 
+### エージェントによる実機の確認
+
+Claude Code（エージェント）に、ラズパイへの反映はさせず、ドライランと状態の読み取りだけをさせる。ドライラン（`--check --diff`）は sudo パスワードを要するので、パスワードの渡し方を絞ることで「反映できない」ことを守る。
+
+- **ラッパー方式**: エージェントに許すコマンドは `scripts/pi-check.sh` と `scripts/pi-status.sh` の 2 つだけにする（`.claude/settings.json` の allow）。`pi-check.sh` は `ansible-playbook site.yml --check --diff` を固定し、引数は `--start-at-task <タスク名>` だけ通す。`pi-status.sh` は固定のサブコマンド 1 つを選び、決まった読み取りコマンドを実行する。引数はコマンドに渡さない。`ansible` や `ssh` の許可パターンを緩めるより、許す範囲をスクリプトの中に閉じ込めるほうが、広がりにくい
+- **パスワードの取り出し口を絞る**: sudo パスワードは、macOS のキーチェーンに入れ、`scripts/keychain-become-pass.sh` が stdout に出す。2 つのラッパーだけが、これを `--become-password-file` に渡す（ansible-core は、実行できるファイルならスクリプトとして実行し、stdout を使う）。反映の守りは 3 段になる
+  1. allow はラッパーだけで、`--check` なしの `ansible-playbook` は deny（`site.yml --check*` も、直接の実行を止めるため残す）
+  2. パスワードに届く経路（`--become-password-file`・`become_pass`・`ANSIBLE_BECOME_*`・`security`・パスワード用スクリプトの直接実行）と、別の実行手段（`ansible`・`ansible-console`・`ansible-pull`・`ssh`・`scp`）を deny する
+  3. ラズパイを `NOPASSWD` にしない。Debian の sudo は `timestamp_type=tty` で、Ansible はタスクごとに pty を使うため、認証のキャッシュも引き継がれない。パスワードを得られなければ、`--check` なしの `site.yml` は、最初のファクト収集（`become: true`）で失敗する
+- **ansible.cfg に書かない・NOPASSWD にしない理由**: `ansible.cfg` に `become_password_file` を書くと、エージェントが素の `ansible-playbook`（`--check` なし）を実行してもパスワードが渡り、反映できてしまう。`NOPASSWD` も、パスワード要求という最後の守りを外す。どちらも、取り出し口がラッパーの中だけという性質を壊す
+- **`lookup('pipe')` を採らない理由**: `group_vars` や playbook に `lookup('pipe', 'security ...')` を書くと、どの `ansible-playbook` の実行でもキーチェーンを読むので、取り出し口がラッパーに閉じない。`group_vars` は全実行で評価されるので、`--syntax-check` などでも読まれうる
+- **環境の掃除**: 共通処理（`scripts/lib/pi-common.sh`）は、`ANSIBLE_*` のすべて・`BASH_ENV`・`ENV`・`PYTHONPATH`・`CDPATH`・`GIT_DIR`・`GIT_COMMON_DIR`・`GIT_WORK_TREE` を unset し、`PATH` を `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` に固定する。この掃除と PATH の固定は、inventory の解決（`git`・`cd`）より前に行う。`BASH_ENV`・`ENV` の unset は、ラッパー自身の起動時にはすでに効いているので、子プロセス（ansible 以降）への持ち越しを防ぐためのもの。呼び出し元の `ANSIBLE_*` は無視される。`SHELLOPTS` は bash が読み取り専用で取り込むので unset できない。そのため、パスワード用スクリプトは `#!/bin/bash -p` と `set +x` で守る（xtrace でパスワードが漏れないようにする）
+- **`pi-status.sh services` の出力**: `systemctl show --property=Id,LoadState,ActiveState,SubState` で、ユニットごとに `Id=`・`LoadState=`・`ActiveState=`・`SubState=` のブロックが出る。入っていないユニットは `LoadState=not-found` と出るので、「止まっている」と「ない」を区別できる（ssh2incus を使わない構成では `not-found` になる）
+- **前提**: `admin_user` の sudo がパスワード必須であること。Raspberry Pi OS の既定で NOPASSWD（`/etc/sudoers.d/010_pi-nopasswd` など）になっている場合は、先に外す。確かめ方は、ラズパイで `sudo -k; sudo -n true` が失敗すれば、パスワード必須
+- **worktree**: ラッパーは、worktree の有無にかかわらず常にメインのチェックアウトの `inventory.yml`（隣の `group_vars/all.yml` も一緒に読まれる）だけを使う（worktree 側を優先しない）。`inventory.yml`・`group_vars/all.yml`・`group_vars/all.yaml`・`group_vars/all.json`・`group_vars/all`（拡張子なし）・`group_vars/all/`・`host_vars/` は、エージェントの Read・Edit・Write を deny している（`group_vars/all.example.yml` は対象外）。グループ名のファイル（`group_vars/<グループ名>.yml`）や play・ロールの vars にも接続変数を書かない（④ のレビューで見る）
+- **変更を人の手に限る**: `scripts/pi-check.sh`・`scripts/pi-status.sh`・`scripts/lib/`・`scripts/keychain-become-pass.sh`・`ansible.cfg` は、エージェント（`implementer` を含む）が Edit・Write しない（deny）。変更はユーザーが手で行う。ラッパーや `ansible.cfg` を書き換えられると、固定した `--check` やパスワードの取り出し口の絞り込みが外れるため
+- **check モードで実機に残るもの**: 通常、実際に実行されるのは、ファクト収集と `check_mode: false` の読み取りだけ（例外は下の「守りの性質」）。ラズパイに残るのは `~/.ansible/tmp` の一時ファイルとログ程度
+- **守りの性質（境界ではない）**: check モードでも実行されるものがある（`check_mode: false` のタスク、`delegate_to: localhost`・`local_action`・`connection: local`、`lookup('pipe')`、コレクションのコード）。そのため `pi-check.sh` は「うっかり反映しない」ための仕組みで、乗っ取られたエージェントに対する境界ではない。また、`ansible_host`・`ansible_ssh_*`・`ansible_connection`・`ansible_become_*` などの接続変数を playbook・ロール・group_vars（グループ名のファイルを含む）に書けば、接続先やパスワードの送り先を変えられる。このため、`pi-check.sh` は ④ でレビュー済みの差分にだけ流す。`security-reviewer` は、これらが増えていないかを見る
+- **deny の限界**: deny は Claude が実行するコマンドの先頭一致で、スクリプトの内部の呼び出しには効かない
+- **残る弱点**: 次は設定では止めきれない
+  - `admin_user` は `incus-admin` グループで root 相当なので、`ssh`・`ansible`・任意の playbook の実行は deny のままにする
+  - キーチェーンは `-T /usr/bin/security` 付きで登録するので、確認ダイアログは出ず、ダイアログは守りにならない。`security` の deny は先頭一致なので、`bash -c`・`env` 経由・python などの経路は止めきれない
+  - Bash の `sed` などでスクリプトや `ansible.cfg` を書き換える経路は、Edit・Write の deny では塞げない
+
 ## 移行計画
 
 現在、移行中のものはない。

@@ -2,7 +2,7 @@
 name: issue
 description: GitHub Issue を起点に、要件定義 → 設計 → 実装 → レビュー → 動作確認の順でサブエージェントを使って対応し、PR を作成する。引数がなければ、既存 Issue に着手するか、.github/ISSUE_TEMPLATE のテンプレートに沿って新規起票するかを聞く
 argument-hint: "[issue番号 または URL]"
-allowed-tools: Bash(ls .github/ISSUE_TEMPLATE), Bash(gh issue view:*), Bash(gh issue list:*), Bash(gh issue create:*), Bash(gh issue comment:*), Bash(gh issue edit:*), Bash(gh api repos/{owner}/{repo}/issues/:*), Bash(gh pr create:*), Bash(gh pr view:*), Edit(.claude/session-titles/*), Bash(git add:*), Bash(git commit:*), Bash(git push:*), Bash(git status:*), Bash(git diff:*), Bash(git switch:*), Bash(git pull:*), Bash(git fetch), Bash(git fetch origin), Bash(git fetch origin --prune), Bash(git worktree list:*), Bash(git worktree add:*)
+allowed-tools: Bash(ls .github/ISSUE_TEMPLATE), Bash(gh issue view:*), Bash(gh issue list:*), Bash(gh issue create:*), Bash(gh issue comment:*), Bash(gh issue edit:*), Bash(gh api repos/{owner}/{repo}/issues/:*), Bash(gh pr create:*), Bash(gh pr view:*), Edit(.claude/session-titles/*), Bash(git add:*), Bash(git commit:*), Bash(git push:*), Bash(git status:*), Bash(git diff:*), Bash(git switch:*), Bash(git pull --ff-only), Bash(git pull --ff-only origin develop), Bash(git fetch), Bash(git fetch origin), Bash(git fetch origin --prune), Bash(git worktree list:*), Bash(git worktree add:*)
 ---
 
 # Issue 対応
@@ -15,7 +15,7 @@ allowed-tools: Bash(ls .github/ISSUE_TEMPLATE), Bash(gh issue view:*), Bash(gh i
 | ② 設計     | `planner`                                                                                                                                                  |
 | ③ 実装     | `implementer`（コード）・`doc-writer`（ドキュメント）を並行                                                                                                |
 | ④ レビュー | `code-reviewer`・`quality-checker`・（ドキュメント変更時）`doc-reviewer`・（セキュリティに関わる変更時）`security-reviewer` を並行。軽微ならレビューを省く |
-| ⑤ 動作確認 | メイン（lint・フォーマット確認）＋ユーザーにラズパイでの確認（`--check --diff`・反映）を依頼。終わりにコミット・push・PR 作成の了承を 1 回取る         |
+| ⑤ 動作確認 | メイン（lint・フォーマット確認・`pi-check.sh`／`pi-status.sh` での実機確認）＋ユーザーに反映・UI の確認を依頼。終わりにコミット・push・PR 作成の了承を 1 回取る |
 
 **ドキュメント（`*.md`、`docs/`、`.claude/` 配下など）の作成・更新はメインや `implementer` では行わず、必ず `doc-writer` に任せる。ドキュメントを変更したときは、どの工程でも `doc-reviewer` を他のエージェントと並行して必ず起動する（④で軽微な修正としてレビューまたは再レビューを省くときを除く）。**
 
@@ -251,7 +251,7 @@ Issue テンプレートは `.github/ISSUE_TEMPLATE/` にある。現在のテ�
        3. behind がなければ、下の「マージ済みブランチの片付け」を行ってから `git switch -c <ブランチ名>` する
        4. behind があれば `git pull --ff-only` を試す。成功したら、下の「マージ済みブランチの片付け」を行ってから `git switch -c <ブランチ名>` する。失敗したら止めてユーザーに聞く（自分で `git stash` などはしない）
      - push は `git push -u origin <ブランチ名>` と、ブランチ名を明示して書く
-   - B. worktree で作る: メインのチェックアウトには触れない（`git switch`・`git stash` などをしない）。先にセッション名ファイルを作ってから（「セッション名」を参照）、`git fetch origin --prune` して、下の「マージ済みブランチの片付け」を行い、`git worktree add --no-track -b <ブランチ名> .claude/worktrees/<ディレクトリ名> origin/<起点ブランチ>` で worktree を作る（`--no-track` を付けないと upstream が `origin/<起点ブランチ>` になり、素の `git push` が起点ブランチに届くおそれがある）。`<ディレクトリ名>` はブランチ名の `/` を `-` に置き換えたもの（例: `feature/22-list-view` → `feature-22-list-view`）。続けて `EnterWorktree` ツールの `path` に作った worktree を渡してセッションを移す（`name` 指定は、ブランチ名の規則に合わないので使わない）。worktree ごとに依存パッケージが要るので、CLAUDE.md の「コマンド」の依存パッケージの導入を実行する。以降のサブエージェントや lint などのコマンドは、worktree のルートから実行する。報告には worktree のパスを書き、差分はそのフォルダをエディタの別ウィンドウで開けば見られると伝える。git 管理外のファイル（`inventory.yml`・`group_vars/all.yml`・`certs/`）は worktree にはないので、ユーザーが worktree から `--check` するときは自分で用意してもらう（中身は読まない）
+   - B. worktree で作る: メインのチェックアウトには触れない（`git switch`・`git stash` などをしない）。先にセッション名ファイルを作ってから（「セッション名」を参照）、`git fetch origin --prune` して、下の「マージ済みブランチの片付け」を行い、`git worktree add --no-track -b <ブランチ名> .claude/worktrees/<ディレクトリ名> origin/<起点ブランチ>` で worktree を作る（`--no-track` を付けないと upstream が `origin/<起点ブランチ>` になり、素の `git push` が起点ブランチに届くおそれがある）。`<ディレクトリ名>` はブランチ名の `/` を `-` に置き換えたもの（例: `feature/22-list-view` → `feature-22-list-view`）。続けて `EnterWorktree` ツールの `path` に作った worktree を渡してセッションを移す（`name` 指定は、ブランチ名の規則に合わないので使わない）。worktree ごとに依存パッケージが要るので、CLAUDE.md の「コマンド」の依存パッケージの導入を実行する。以降のサブエージェントや lint などのコマンドは、worktree のルートから実行する。報告には worktree のパスを書き、差分はそのフォルダをエディタの別ウィンドウで開けば見られると伝える。git 管理外のファイル（`inventory.yml`・`group_vars/all.yml`・`certs/`）は worktree にはない。`scripts/pi-check.sh`・`scripts/pi-status.sh` は、worktree の有無にかかわらず常にメインのチェックアウトの `inventory.yml`（とその隣の `group_vars/all.yml`）だけを使うので、⑤ の実機確認に用意は要らない。ユーザーが worktree から `ansible-playbook` を直接実行するときだけ、自分で用意してもらう（中身は読まない。`inventory.yml`・`group_vars/all.yml`・`host_vars/` はエージェントの deny で読み書きできない）
    - マージ済みブランチの片付け（A・B どちらも、ブランチを作る直前に行う）: PR のマージ時にリモートの作業ブランチを消すのは、GitHub のリポジトリ設定「Automatically delete head branches」に任せる（`git push origin --delete` は使わない）。ローカルの作業ブランチは、マージのタイミングをセッションが知らないので、ここで片付ける
      1. `git fetch origin --prune` を実行する（A・B 共通。直前に実行済みなら省いてよい。`git pull` は prune しないので、これがないと、リモートで消えたブランチの追跡先が `[gone]` にならない）
      2. `git branch -vv` で追跡先が `[gone]` になっていて、かつ `git branch --merged origin/<起点ブランチ>` に含まれるローカルのブランチを選ぶ
@@ -261,7 +261,7 @@ Issue テンプレートは `.github/ISSUE_TEMPLATE/` にある。現在のテ�
    - `<修正内容>` は内容を表す英語の kebab-case で、20文字まで（例: `bug/12-fix-load-error`）
    - ブランチを作ったら、ブランチ名（worktree で作ったときは worktree のパスも）をステータス欄と③の工程コメントに書く
 3. 次を**並行して**起動する。それぞれ、変更がなければそのエージェントは起動しない
-   - `implementer`: 確定した要件と `planner` の設計を渡してコードを実装させる（`.claude/rules/` のルールに従う。lint・構文チェック・フォーマットまで確認させる。ラズパイへの接続や `git push` など外部に反映されるコマンドは実行させない。ドキュメントは編集させない）
+   - `implementer`: 確定した要件と `planner` の設計を渡してコードを実装させる（`.claude/rules/` のルールに従う。lint・構文チェック・フォーマットまで確認させる。ラズパイへの接続（`scripts/pi-check.sh`・`scripts/pi-status.sh` を含む。実機の確認は ⑤ でメインが行う）や `git push` など外部に反映されるコマンドは実行させない。ドキュメントは編集させない。Edit・Write が deny のファイル（`scripts/pi-check.sh`・`scripts/pi-status.sh`・`scripts/lib/`・`scripts/keychain-become-pass.sh`・`ansible.cfg`）は編集させず、変更案（差分）を報告させて、ユーザーが手で直す。Bash の `sed` などで回避させない）
    - `doc-writer`: 確定した要件と `planner` の設計のうち、作成・更新するドキュメントを渡して書かせる
 4. 起動したエージェントが報告した変更ファイルの一覧（リポジトリルートからのパス）を控える。`doc-writer` が「実装と照らし合わせて確認が必要」とした箇所は、④の `doc-reviewer` に伝える。`implementer` の報告にドキュメントの更新が必要な点があれば、`doc-writer` に依頼してから④に進む（その変更ファイルも一覧に加える）
 5. 変更ファイルの一覧と実装内容の要約をユーザーに見せる。CLAUDE.md の「サブエージェントの使い方」の「問題がない」ときは、了承を取らずに④へ進む。問題や決める点があれば止めて確認する
@@ -284,18 +284,24 @@ Issue テンプレートは `.github/ISSUE_TEMPLATE/` にある。現在のテ�
 1. 変更したファイルだけを対象に、最終確認として CLAUDE.md の「コマンド」の lint とフォーマット確認を実行する（構文チェックは④で済んでいるので行わない）
    - フォーマット確認が失敗したときは、`quality-checker` にフォーマット修正のコマンドで直させ（④の手順 2 のとおり、起動前に変更ファイルをステージし直す）、もう一度確認する
    - lint のエラーがあれば修正させ、④の手順 3（修正後の再確認）から再開する。コードのエラーは `implementer` に修正させる
-2. ユーザーに次をまとめて報告する。問題や決める点があれば、報告の先頭に書き、先に確認する（手順 3）
-   - レビュー結果とチェック結果の要約
+2. 実機の確認が「あり」の変更（タスク・変数・テンプレートの挙動が変わる変更。ドキュメントや `.claude/` だけの変更は「なし」。迷ったら「あり」）では、メインが次を行う。エージェントが実機に対して実行してよいのは `scripts/pi-check.sh` と `scripts/pi-status.sh` だけで、仕組みと実行してはいけないコマンドは CLAUDE.md の「コマンド」に従う
+   - `scripts/pi-check.sh` を実行する（Bash の timeout は 600000）。changed・failed・skipped のタスクと差分を、設計の期待（どのタスクが changed になり、どんな差分が出れば正しいか。変わらないはずのタスクが changed になっていないか、も含める）と照らして報告する。必要なら `scripts/pi-status.sh <サブコマンド>` で状態を読む（`services` は各ユニットの状態を表示し、止まっているユニットがあっても失敗にならない）
+   - `scripts/pi-check.sh` は、④ でレビュー済みの差分にだけ流す。④ のあとにコードを変えたら、再レビューしてから流す。確認を通すために、ラッパー・`ansible.cfg`・`inventory.yml`・`group_vars/`・`host_vars/` を書き換えない（これらの編集は deny で止めてあり、ユーザーが手で行う）
+   - assert で止まった・unreachable・キーチェーンのエラーのときは、回避（`ssh_lockout_check: false`、inventory の変更、`-e` の指定）をせず、結果と原因の見立てを報告して止まる。初回のラズパイで check モードの性質から後段が失敗する（パッケージがまだない、など）ときは、その旨を添える
+   - macOS でない、またはキーチェーン未登録でラッパーが失敗するときは、従来どおりユーザーに `ansible-playbook site.yml --check --diff -K` を頼む
+   - ユーザーが反映している最中は、ラッパーを実行しない
+   - Issue・PR・コミット・工程コメントには、ホスト名・IP・tailnet の機器名を書かず、要約（changed の数、ルールの有無など）だけを書く
+3. ユーザーに次をまとめて報告する。問題や決める点があれば、報告の先頭に書き、先に確認する（手順 4）
+   - レビュー結果とチェック結果の要約（手順 2 のドライラン・状態の確認結果を含む）
    - **コミット・push・PR 作成の予定**: 変更ファイルの一覧と差分の要約、予定のコミットメッセージ、PR のタイトルと宛先ブランチ
-   - **ユーザーがラズパイで確認すべき箇所**: エージェントはラズパイに接続しないので、実機での確認はユーザーに頼む。次を具体的に書く
-     - `ansible-playbook site.yml --check --diff -K` で、どのタスクが changed になり、どんな差分が出れば正しいか（変わらないはずのタスクが changed になっていないか、も含める）
-     - 反映（`ansible-playbook site.yml -K`）するか、した後に何で確かめるか（例: 別のターミナルで Tailscale 経由の SSH が通る、`sudo ufw status verbose` の内容、WebUI が開く、`incus launch` で作ったインスタンスに鍵で入れる）。もう一度流して changed が 0 になること（冪等性）も頼む
+   - **ユーザーに頼む確認**: ユーザーにしかできない反映と UI の確認だけを頼む。次を具体的に書く
+     - 反映（`ansible-playbook site.yml -K`）するか、した後に何で確かめるか（例: 別のターミナルで Tailscale 経由の SSH が通る、WebUI が開く、Tailscale の管理画面での表示、`incus launch` で作ったインスタンスに鍵で入れる）。反映後はメインが `scripts/pi-check.sh`（changed が 0 になること＝冪等性）と `scripts/pi-status.sh` で再確認するので、反映したら知らせてもらう
      - SSH・ufw・Tailscale を変えるときは、反映中は今の SSH セッションを閉じず、別のセッションで入れることを確かめてから閉じるよう書き添える
-     - タスク・変数・テンプレートの挙動が変わる変更は「あり」。ドキュメントや `.claude/` だけの変更は「なし」。迷ったら「あり」とする。頼む確認がなければ、その旨を書く
-3. 2 段階で進める
+     - 頼む確認がなければ、その旨を書く
+4. 2 段階で進める
    - 問題や決める点があるとき: まず問題の扱いを AskUserQuestion で確認する。③に戻るなら戻る（設計から見直す必要があれば②に戻る）。コミットへ進んでよい扱いになったら、片付いた結果を踏まえて、次の了承を取る
-   - 問題がないとき（片付いたあとを含む）: 「（ラズパイでの確認を頼んだときは、確認して問題がなければ）そのままコミット・push・PR 作成まで進めてよいか」を 1 回だけ聞き、ユーザーが了承するまで待つ。この了承が PR 作成の了承を兼ねる。確認で問題が見つかったと言われたら、内容を聞いて③に戻る（設計から見直す必要があれば②に戻る）。問題の扱いの確認（AskUserQuestion）と、コミット・push・PR 作成の了承は、1 つの質問にまとめない
-4. ⑤の工程コメントを追加・更新し、ステータス欄を更新してから PR 作成に進む
+   - 問題がないとき（片付いたあとを含む）: 「（反映を頼んだときは、反映したと知らせてもらい、メインが `scripts/pi-check.sh`（changed が 0）と `scripts/pi-status.sh` で再確認して問題がなければ）そのままコミット・push・PR 作成まで進めてよいか」を 1 回だけ、条件付きで聞き、ユーザーが了承するまで待つ。この了承が PR 作成の了承を兼ねる。再確認で問題があった・ユーザーが問題を見つけたときは、止まって内容を伝え、③に戻る（設計から見直す必要があれば②に戻る）。問題の扱いの確認（AskUserQuestion）と、コミット・push・PR 作成の了承は、1 つの質問にまとめない
+5. ⑤の工程コメントを追加・更新し、ステータス欄を更新してから PR 作成に進む
 
 ## PR 作成
 

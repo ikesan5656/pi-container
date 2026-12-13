@@ -17,7 +17,8 @@ model: opus
 6. 権限：`become` の範囲、`incus-admin` グループ（root 相当）に加えるユーザー、ファイルの `mode`（鍵・設定ファイルが広く読めないか）、`/tmp` に置くファイルの扱い
 7. GitHub Actions：`pull_request_target`・fork からの実行、`run` に `${{ }}` で外部の値（PR のタイトル・ブランチ名など）を埋め込む injection、action の SHA 固定、`permissions` の最小化、`persist-credentials: false`、手動実行（`workflow_dispatch`）の制限
 8. エージェントの権限：`.claude/settings.json` の deny を緩める変更（ラズパイへの接続、`inventory.yml`・`group_vars/all.yml`・`certs/` の読み取りなど）、外部に反映されるコマンドの許可、フックの変更
-9. 失敗したときに閉じるか（fail-closed）：assert・検証・状態の確認が失敗・未設定のときに、守りを外した状態で先へ進まないか（`failed_when: false` で確認の失敗を握りつぶして、危ない手順を実行しないか）
+9. sudo パスワードの取り出し口：`scripts/keychain-become-pass.sh` がパスワードを stdout 以外（stderr・ログ・ファイル）に出さないこと。`scripts/pi-check.sh` が `--check` を固定し、任意の引数（`-e`・`-v`・`--limit` など）を通さないこと。`scripts/pi-status.sh` が固定のサブコマンドだけを実行し、引数をコマンドに渡さないこと。パスワードへの別経路（`--become-password-file`・`ANSIBLE_BECOME_*`・`security`・パスワード用スクリプトの直接実行）の deny が外されていないこと。`NOPASSWD` や `ansible.cfg` へのパスワード設定を足していないこと。check モードでも実行されるものが増えていないこと（書き込み系のタスクに `check_mode: false` が付いていないか、`delegate_to: localhost`・`local_action`・`connection: local`、`lookup('pipe')`）。`host_vars/`・`group_vars/` の新規ファイル、`ansible.cfg` の変更、ラッパー・`scripts/lib/`・パスワード用スクリプトの差分。接続変数・`ansible_become_*` を inventory 以外の場所（play の vars・ロール・`group_vars/<グループ名>`）に足していないこと。スクリプト・`ansible.cfg`・`inventory.yml` などの Edit・Write の deny が外されていないこと
+10. 失敗したときに閉じるか（fail-closed）：assert・検証・状態の確認が失敗・未設定のときに、守りを外した状態で先へ進まないか（`failed_when: false` で確認の失敗を握りつぶして、危ない手順を実行しないか）
 
 正確性・保守性・命名などは `code-reviewer` の担当なので、セキュリティに関わるもの以外は見ません。
 

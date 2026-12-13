@@ -25,17 +25,26 @@ Raspberry Pi（Raspberry Pi OS Lite 64-bit、Debian 13 trixie、arm64）を、Ta
 | 型チェック（構文チェック）| `ansible-playbook site.yml --syntax-check`                                                    |
 | フォーマット確認         | `.yml`: `ansible-lint <ファイル>`（yaml の整形ルールを含む）／`.md`・`.j2`・`.sh`: なし       |
 | フォーマット修正         | `.yml`: `ansible-lint --fix=all <ファイル>`／それ以外: なし                                   |
-| テスト                   | なし（ラズパイへの `--check --diff` はユーザーが行う。下を参照）                              |
+| テスト                   | ドライラン: `scripts/pi-check.sh`／状態の読み取り: `scripts/pi-status.sh <サブコマンド>`（macOS＋キーチェーン登録済みのとき。下を参照） |
 
 コマンドはリポジトリのルートから実行する（`cd` すると `.claude/settings.json` の許可パターンに当たらず、毎回確認が出るため）。
 
 lint とフォーマットは**変更したファイルだけ**を引数に渡し、リポジトリ全体には実行しない（以前からある違反まで直してしまわないため）。`ansible-lint` に `group_vars/all.example.yml` や `.j2` を渡すと誤判定することがあるので、出力が変更と関係ないときは報告だけにとどめる。
 
+**エージェントが実機に対して実行してよいコマンド**（次の 2 つのラッパーだけ。`.claude/settings.json` の allow に入れてある。実行するのは ⑤ のメインで、`implementer` などのサブエージェントは実行しない）:
+
+- `scripts/pi-check.sh`（`--start-at-task <タスク名>` だけ付けてよい）: `ansible-playbook site.yml --check --diff` を固定で実行するドライラン。実機に書き込まない（`check_mode: false` のタスクなどは check モードでも実行されるので、「うっかり反映しない」ための仕組みで、乗っ取られたエージェントに対する境界ではない）。④ でレビュー済みの差分にだけ流す
+- `scripts/pi-status.sh <サブコマンド>`: 固定の読み取りコマンドを 1 つ実行する（`ufw`・`tailscale`・`incus-list`・`incus-profile`・`incus-storage`・`incus-config`・`incus-trust`・`services`・`sshd`・`ports`）。任意のコマンドは渡せない
+- どちらも、sudo パスワードをラッパーの中だけで macOS のキーチェーンから取り出す（登録は README を参照）。macOS でない、またはキーチェーン未登録のときは失敗するので、従来どおりユーザーに `ansible-playbook site.yml --check --diff -K` を頼む。ユーザーが反映している最中は実行しない。詳しい理由は `docs/architecture.md` の「エージェントによる実機の確認」
+
 **エージェントに実行させないコマンド**（ユーザーが自分で実行する。`.claude/settings.json` の deny にも入れてある）:
 
-- `ansible-playbook site.yml --check --diff -K`（ドライラン）と `ansible-playbook site.yml -K`（反映）。どちらも実機のラズパイに接続し、sudo パスワードを要する。`--syntax-check` だけはエージェントが実行してよい
-- `ansible <ホスト> ...`（アドホック実行）、`ssh`・`scp`、`scripts/make-ui-cert.sh`（ラズパイに証明書を登録する）
-- ラズパイ上のコマンド（`incus`・`tailscale`・`ufw` など）
+- `ansible-playbook site.yml -K`（反映）。実機のラズパイに接続し、sudo パスワードを要する。`--syntax-check` だけはエージェントが実行してよい
+- `ansible-playbook` の直接の `--check`、`-K`・`--ask-become-pass`・`--become-password-file` などのパスワードの直接指定、`ANSIBLE_BECOME_*` の環境変数
+- `scripts/keychain-become-pass.sh` の直接実行、`security`（キーチェーンの読み取り）
+- 次のファイルの編集（`implementer` を含むエージェントは Edit・Write しない。`.claude/settings.json` の deny に入れる。必要ならユーザーに頼む）: `scripts/pi-check.sh`・`scripts/pi-status.sh`・`scripts/lib/`・`scripts/keychain-become-pass.sh`・`ansible.cfg`。`inventory.yml`・`group_vars/all.yml`・`group_vars/all.yaml`・`group_vars/all.json`・`group_vars/all`（拡張子なし）・`group_vars/all/`・`host_vars/` は、読み書きとも deny（`group_vars/all.example.yml` は対象外）。グループ名のファイル（`group_vars/<グループ名>.yml`）や play・ロールの vars にも接続変数を書かない（④ のレビューで見る）。確認を通すために、これらを書き換えない。なお、Bash の `sed` などで書き換える経路は設定では塞ぎきれない（`docs/architecture.md` の残る弱点を参照）
+- `ansible <ホスト> ...`（アドホック実行）、`ansible-console`、`ansible-pull`、`ssh`・`scp`、`scripts/make-ui-cert.sh`（ラズパイに証明書を登録する）
+- ラズパイ上の書き込み操作、および上の 2 つのラッパー以外でのラズパイ上のコマンド（`incus`・`tailscale`・`ufw` など）
 
 一部だけ流したいときは `--start-at-task` を使うか、一時的に `site.yml` を削る（タグは使っていない）。Tailscale の認証キーは `TS_AUTHKEY=tskey-... ansible-playbook site.yml -K` のように環境変数だけで渡し、ファイルには書かない。
 
@@ -47,7 +56,7 @@ lint とフォーマットは**変更したファイルだけ**を引数に渡�
 
 - `git fetch origin` → `git worktree add --no-track -b <ブランチ名> .claude/worktrees/<ディレクトリ名> origin/develop`（ディレクトリ名は、ブランチ名の `/` を `-` に置き換えたもの。`--no-track` を付けないと upstream が `origin/develop` になり、素の `git push` が `develop` に届くおそれがある）
 - `EnterWorktree` の `path` に worktree を渡してセッションを移す（`name` 指定は使わない）→ 依存パッケージの導入（コレクションはユーザー単位で入るので、導入済みなら省いてよい）
-- worktree には git 管理外の `inventory.yml`・`group_vars/all.yml`・`certs/` がない。エージェントの作業には不要（`.example` を使う）。ユーザーが worktree から `--check` するときは、自分で用意してもらう
+- worktree には git 管理外の `inventory.yml`・`group_vars/all.yml`・`certs/` がない。エージェントの作業には不要（`.example` を使う）。`scripts/pi-check.sh`・`scripts/pi-status.sh` は、worktree の有無にかかわらず常にメインのチェックアウトの `inventory.yml`（とその隣の `group_vars/all.yml`）だけを使う。ユーザーが worktree から `ansible-playbook` を直接実行するときは、自分で用意してもらう
 - worktree の中でも、コマンドはその worktree のルートから実行する。差分は、その worktree のフォルダをエディタの別ウィンドウで開けば見られる
 - PR を作成したあとは、`ExitWorktree`（action: keep）でメインに戻り、`git worktree remove <パス>` で worktree を消す（ブランチは消さない）。失敗したとき（変更や未追跡ファイルが残っているなど）は `--force` を使わず、ユーザーに報告して確認する
 - メインのチェックアウトで作業して PR を作成したあとは、`git switch develop` でメインを起点ブランチに戻す（作業ブランチに残すと、次のセッションが「ほかのセッションが作業中」と誤判定して worktree を作る）。切り替えられない・切り替えるべきでないときは、`git stash` や `--force` で回避せず、戻さずにユーザーに知らせる
@@ -66,7 +75,7 @@ Issue 対応を含むすべての作業で、計画（Issue 対応では①要�
 - `doc-writer` の「実装と照らし合わせて確認が必要」な点が、④ の `doc-reviewer` で解消している（③→④ では止めず、`doc-reviewer` に渡す。④ でも解消できなければ止まる）
 - 上記以外でも、決める点・懸念（実装できないという報告、② への差し戻しが要るときなど）がない
 
-軽微と判断してレビューを省いたときは、省いた理由を要約に含めるだけで、聞かずに進む。決めなければいけない点や問題点があるときは、必ず止めてユーザーに確認する（選択が要るものは AskUserQuestion）。動作確認では、ユーザーにしかできない・ユーザーが必要な動作確認（ラズパイへの `--check --diff`・反映、実機での接続確認など）だけを頼み、頼む確認がなければその旨を書く。動作確認のあとのコミット・push・PR 作成の了承は、問題がなければ 1 回だけ取る（Issue 対応では⑤の了承が PR 作成の了承を兼ねる）。動作確認で問題や決める点があるときは、先に問題の扱いを確認し、片付いてから了承を取る。Issue の進捗記録は、止まらずに進むときも同じように行う。同じ工程の中の「指摘 → 修正依頼 → 再確認」の繰り返しは、了承なしで進めてよい。
+軽微と判断してレビューを省いたときは、省いた理由を要約に含めるだけで、聞かずに進む。決めなければいけない点や問題点があるときは、必ず止めてユーザーに確認する（選択が要るものは AskUserQuestion）。動作確認では、ユーザーにしかできない・ユーザーが必要な動作確認（反映、WebUI など UI での確認、実機での接続確認など）だけを頼み（ドライランと状態の読み取りは、メインが `scripts/pi-check.sh`・`scripts/pi-status.sh` で行う）、頼む確認がなければその旨を書く。動作確認のあとのコミット・push・PR 作成の了承は、問題がなければ 1 回だけ取る（Issue 対応では⑤の了承が PR 作成の了承を兼ねる）。動作確認で問題や決める点があるときは、先に問題の扱いを確認し、片付いてから了承を取る。Issue の進捗記録は、止まらずに進むときも同じように行う。同じ工程の中の「指摘 → 修正依頼 → 再確認」の繰り返しは、了承なしで進めてよい。
 
 サブエージェントは、報告を要点のみにし、最後に「ユーザーの判断が必要な点」の見出しを設けて書く（`quality-checker` は対象外）。対象は次のもの。各項目に選択肢・推奨案・理由を短く添え、簡潔さより優先して省略しない。なければ「なし」と書く。
 
@@ -80,7 +89,7 @@ Issue 対応を含むすべての作業で、計画（Issue 対応では①要�
 
 メインは、この項目に「なし」以外があれば、次の工程や再依頼に進む前に止めて、項目を削らず、選択肢・推奨案・理由を保ったままユーザーに提示する（「なし」なら止まらない）。選択が必要なものは AskUserQuestion で示す（`/issue` スキルの「判断が必要なとき」と同じ形）。
 
-ドキュメント（`*.md`、`docs/`、`.claude/` 配下など）の作成・更新は、メインや `implementer` では行わず `doc-writer` に任せる。コード（`site.yml`・`roles/`・`group_vars/*.example.yml`・`inventory.example.yml`・`scripts/` など）の変更もあるときは、`implementer` と `doc-writer` を**並行して**起動する。
+ドキュメント（`*.md`、`docs/`、`.claude/` 配下など）の作成・更新は、メインや `implementer` では行わず `doc-writer` に任せる。コード（`site.yml`・`roles/`・`group_vars/*.example.yml`・`inventory.example.yml`・`scripts/` など。ただし、上の deny のファイル（`scripts/pi-check.sh`・`scripts/pi-status.sh`・`scripts/lib/`・`scripts/keychain-become-pass.sh`・`ansible.cfg`）を除く。これらは変更案を報告し、ユーザーが手で直す。Bash の `sed` などで回避しない）の変更もあるときは、`implementer` と `doc-writer` を**並行して**起動する。
 
 `implementer`・`doc-writer` の作業が終わったら、`code-reviewer` と `quality-checker` を**並行して**起動し、両方が報告した変更ファイルの一覧を渡す。ドキュメントを変更していれば、`doc-reviewer` も同時に必ず起動する。変更が、次のどれかに触れるときは、`security-reviewer` も同時に起動する（迷ったら起動する。観点は `.claude/agents/security-reviewer.md`）。ドキュメントだけを変更したときも、フォーマットを確認・修正するため `quality-checker` を起動する（`code-reviewer` は、コードを変更していなければ起動しない）。
 
@@ -88,6 +97,7 @@ Issue 対応を含むすべての作業で、計画（Issue 対応では①要�
 - apt リポジトリ・署名鍵・外部からのダウンロード（`roles/incus/` の Zabbly、`roles/tailscale/` のインストールスクリプト、`roles/ssh2incus/` の `.deb`）
 - Incus の公開範囲・認証（`incus_https_address`、trust 証明書、`scripts/make-ui-cert.sh`）、インスタンスの cloud-init（ユーザー・鍵・sudo）
 - 公開範囲・接続元に関わる変数（`ssh_allow_cidrs`、ポート、`admin_user`、`tailscale_authkey` など）の追加・既定値の変更
+- ラズパイへの接続・become パスワードを扱うもの（`scripts/keychain-become-pass.sh`・`scripts/pi-*.sh`・`scripts/lib/`）
 - Secrets・トークン・環境変数（`TS_AUTHKEY` など）、`no_log` の付け外し
 - CI（`.github/workflows/`）、`.claude/settings*.json`・`.claude/hooks/`、依存（`requirements.yml`）の追加・更新
 
@@ -108,6 +118,7 @@ Issue 対応を含むすべての作業で、計画（Issue 対応では①要�
 - `roles/<名前>/{tasks,handlers,templates}/`。ロールに `defaults/` は置かない
 - `group_vars/all.example.yml`: すべての変数の定義と既定値（日本語のコメント付き）
 - `scripts/make-ui-cert.sh <user@host>`: 母艦PCで実行し、WebUI 用のクライアント証明書を `certs/` に作り、ラズパイで `incus config trust add-certificate` で登録する
+- `scripts/pi-check.sh`・`scripts/pi-status.sh`・`scripts/keychain-become-pass.sh`（共通処理は `scripts/lib/pi-common.sh`）: エージェントが実機を確認するためのラッパー。`pi-check.sh` は `--check --diff` 固定のドライラン、`pi-status.sh` は固定の読み取りコマンドを 1 つ実行する。`keychain-become-pass.sh` は sudo パスワードをキーチェーンから取り出して stdout に出すだけで、2 つのラッパーが `--become-password-file` に渡す（直接は実行しない）
 
 設計の詳しい説明、各方針の理由は `docs/architecture.md` にある。設計に関わる変更をするときは先に読むこと。
 
@@ -120,7 +131,7 @@ Issue 対応を含むすべての作業で、計画（Issue 対応では①要�
 - **`command` は状態を見てから実行する（冪等性）**: `incus storage show default` で `incus admin init --preseed` の要否を決める／default プロファイルの今の `cloud-init.vendor-data` と `vendor-data.yml.j2` の描画結果を比べてから設定する／`tailscale status --json` の `BackendState` で `tailscale up` の要否を決める
 - **`incus` ロール**: 署名鍵の指紋（assert に直書き）を確かめてから Zabbly の apt リポジトリを足し、`incus_package`（`incus-base` はコンテナのみ、`incus` は VM も）と `incus-ui-canonical` を入れる。default プロファイルの cloud-init vendor-data（`instance_*` の値でユーザー・SSH 鍵・タイムゾーン・ロケール）が効くのは `images:.../cloud` のイメージだけ
 - **`ssh2incus` ロール**: `ssh2incus_deb_url` が空なら丸ごと飛ばす
-- **秘密の値はファイルに書かない**: `tailscale_authkey` は `lookup('env', 'TS_AUTHKEY')` で読み、使うタスクには `no_log: true` を付ける
+- **秘密の値はファイルに書かない**: `tailscale_authkey` は `lookup('env', 'TS_AUTHKEY')` で読み、使うタスクには `no_log: true` を付ける。sudo パスワードもファイルに書かず、キーチェーンからラッパーの中だけで `--become-password-file` に渡す（`ansible.cfg` には書かず、`NOPASSWD` にもしない）
 
 ### 現状と方針の差
 

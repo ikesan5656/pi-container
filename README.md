@@ -42,6 +42,27 @@ ansible-playbook site.yml -K                  # 反映（-K は sudo パスワ�
 
 Tailscale の認証キーを使う場合は、`TS_AUTHKEY=tskey-... ansible-playbook site.yml -K` のように環境変数で渡します（ファイルには書きません）。
 
+### sudo パスワードをキーチェーンに登録する（任意）
+
+`scripts/pi-check.sh`（ドライラン）と `scripts/pi-status.sh`（状態の読み取り）は、macOS のキーチェーンに登録した sudo パスワードを使います。Claude Code に実機の確認をさせるときに必要で、自分で使うだけなら不要です。
+
+```bash
+security add-generic-password -s pi-container -a become -T /usr/bin/security -w
+```
+
+`-w` を最後に値なしで付けると、パスワードを対話で聞かれ、シェルの履歴に残りません。登録し直すときは `-U` を足します。項目名（サービス `pi-container`、アカウント `become`）は固定です。Ansible は、パスワードを取り出すスクリプトの出力から末尾の改行だけを取り除きます（前後のスペースはそのままパスワードの一部になります）。`-T /usr/bin/security` 付きで作った項目は、確認ダイアログなしで読めます。ダイアログが出るのは、キーチェーンがロック中のときと、`-T` なしで作った項目のときです。ロック中ならロックを解除し、`-T` なしで作ったなら、「常に許可」を選ぶか、`-U` を付けて登録し直します。
+
+前提として、`admin_user` の sudo がパスワード必須である必要があります。Raspberry Pi OS の既定では、`/etc/sudoers.d/010_pi-nopasswd` などで NOPASSWD になっていることがあるので、先に外してください。ラズパイで `sudo -k; sudo -n true` を実行して失敗すれば、パスワード必須です。
+
+ラッパーは、呼び出し元の `ANSIBLE_*` 環境変数を無視します（自分で `ANSIBLE_SSH_ARGS` などを設定していても、ラッパーでは効きません）。
+
+```bash
+scripts/pi-check.sh                  # ドライラン（--check --diff 固定）
+scripts/pi-status.sh ufw             # 状態の読み取り（サブコマンドは scripts/pi-status.sh の usage を参照）
+```
+
+引数は固定で、不正な引数は usage を出して終了コード 2 で止まります。`scripts/pi-status.sh services` は各ユニットの状態を表示し、止まっているユニットがあっても失敗にはなりません。出力は `Id=`・`LoadState=`・`ActiveState=`・`SubState=` のブロックがユニットごとに出ます。入っていないユニットは `LoadState=not-found` と出るので、「止まっている」と「ない」を区別できます（ssh2incus を使わない構成では `not-found` になります）。キーチェーンから取り出せないときは、`scripts/keychain-become-pass.sh` の日本語のエラーメッセージ（登録コマンド）が Ansible のエラー文に含まれます。
+
 ## 反映後に手作業でやること
 
 1. **Tailscale**：認証キーを使わなかった場合はラズパイで `sudo tailscale up` を実行します。そのあと管理画面で、このマシンの「Disable key expiry」を選びます
@@ -83,7 +104,7 @@ ssh -p 2222 <インスタンス内ユーザー>@<インスタンス名>~<ホス�
 `.claude/` に Claude Code の設定一式（エージェント・`/issue` スキル・フック・権限）があります。
 
 - `/issue 12` で既存の Issue に着手し、`/issue` だけなら新規起票から始めます。要件定義 → 設計 → 実装 → レビュー → 動作確認 → PR 作成の順に進みます
-- Claude はラズパイに接続しません（`--check`・反映・`ssh` は権限で拒否しています）。`ansible-playbook site.yml --check --diff -K` と反映は自分で実行します
+- Claude が実機に対して実行するのは、ドライラン（`scripts/pi-check.sh`）と固定の読み取り（`scripts/pi-status.sh`）だけです。macOS で、上のキーチェーン登録が済んでいることが前提です。反映（`ansible-playbook site.yml -K`）、WebUI などの UI の確認、`ssh` は権限で拒否しているので、自分で行います
 - 手元に `ansible-lint`（`brew install ansible-lint`。Homebrew がなければ `pip install ansible-lint`）、`gh`（認証済み）、`jq` を入れておきます。`shellcheck`（`brew install shellcheck`）は任意で、あれば `.sh`（`scripts/`・`.claude/hooks/`）の lint にも使います
 - 方針と手順は [.claude/CLAUDE.md](.claude/CLAUDE.md)、設計の理由は [docs/architecture.md](docs/architecture.md) にあります
 
