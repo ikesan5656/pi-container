@@ -6,6 +6,13 @@ admin_user: pi
 ssh_allow_cidrs:
   - 192.168.0.0/24
 
+# 反映前のロックアウト確認。true（未定義も同じ）なら次を確かめ、外れたら中止する
+#   ・接続ユーザーが admin_user か
+#   ・接続先ポートが 22 か
+#   ・接続元が ssh_allow_cidrs に入るか、接続先が tailscale0 のアドレス（Tailscale 経由）か
+# 誤判定で止まるときだけ false にする（IPv6 の LAN から接続している、など）
+ssh_lockout_check: true
+
 # 空なら Tailscale のログインは手動（sudo tailscale up）
 tailscale_authkey: "{{ lookup('env', 'TS_AUTHKEY') }}"
 

@@ -40,6 +40,18 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - `base` は、`admin_user` の `authorized_keys` があり空でないことを assert してから、パスワード認証を無効にする
 - sshd の設定は元の `sshd_config` を書き換えず、`sshd_config.d/00-hardening.conf` に置く（数字が小さいほど先に読まれ、先勝ちで効く）。置く前に `sshd -t` で検証する
 - `firewall` は 22・WebUI・ssh2incus を `tailscale0` でだけ許可する。Tailscale がまだ動かない段階のために、`ssh_allow_cidrs`（LAN）からの SSH も許可する（Tailscale で入れると確かめたら空にしてよい）
+- 反映の前に、次の確認で、締め出される接続を中止する。`ssh_lockout_check: false` で飛ばせる。既定は `true` で、タスク側で `| default(true) | bool` と読むため、既存の `group_vars/all.yml` に書き足さなくても確認される
+  - `base`（sshd の設定を置く前）: 接続しているユーザーが `admin_user` と一致するか。違うと `AllowUsers` で自分が入れなくなる
+  - `firewall`（ufw を有効にする前）: 接続先ポートが 22 か（ufw が SSH に許可するのは 22 番だけ）。かつ、接続元 IP が `ssh_allow_cidrs` に入るか、`SSH_CONNECTION` の接続先 IP がラズパイの `tailscale0` のアドレス（プレイの最初に集めたファクト）と一致するか（Tailscale 経由）。外れると、有効にした時点で SSH が切れる
+
+確認の実装方針は次のとおり。
+
+- 接続ユーザーと接続元は `ansible_env`・`ansible_user_id` で取らない。プレイ全体が `become: true` で動くため、ファクトは root のものになり、`SSH_CONNECTION` も sudo で消える。そのため、`become: false` のタスクで `id -un` と `printenv SSH_CONNECTION`（接続元 IP・接続元ポート・接続先 IP・接続先ポートの順）を読む
+- Tailscale 経由かどうかは、接続元の範囲ではなく、接続先 IP が `tailscale0` のアドレスと一致するかで決める（ufw の許可が `tailscale0` に絞ってあるのに合わせるため）。`tailscale0` がない（未ログイン）ときは Tailscale 経由とみなさない
+- `ssh_allow_cidrs` の IPv4 の範囲の判定は、Jinja で IP を整数にして行う（`ansible.utils` や netaddr のような依存を増やさない）。プレフィックス長が不正な要素（`/abc`、`/33` など）と IPv6 の要素は判定に使わない（届かない扱い）
+- Tailscale 以外の IPv6 の接続元や、接続元が取れないとき（ローカル接続など）は、判定できないので中止する。誤判定で止まるときは `ssh_lockout_check: false` にする
+
+限界として、IP とポートだけで判定し、ufw の現在のルールは読まない。反映済みのラズパイで、古い許可のルールが残っていて実際は届くときでも、`ssh_allow_cidrs` に入らなければ止まることがある（このときも `ssh_lockout_check: false`）。
 
 ### check モードで動く
 
