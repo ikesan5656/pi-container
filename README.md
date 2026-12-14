@@ -10,10 +10,10 @@ Raspberry Pi を、Tailscale 経由でだけ入れる「自宅用VPS」にする
 | ロール | 内容 |
 |---|---|
 | base | セキュリティ更新の自動適用、SSH強化（鍵認証のみ・root禁止）、sudo のパスワード必須化（NOPASSWD を外す） |
-| tailscale | Tailscale のインストールとログイン |
+| tailscale | Tailscale のインストールとログイン（コンテナのサブネットの広告は、ufw を有効にしたあとに `firewall` が行う） |
 | incus | Zabbly リポジトリから Incus（`incus_package` が `incus` のときは WebUI も）、初期化、cloud-init 付き default プロファイル |
 | ssh2incus | インスタンスへ直接SSHで入るためのツール（任意） |
-| firewall | ufw：SSH / Incus（API・WebUI、:8443）/ ssh2incus は Tailscale 経由のみ許可 |
+| firewall | ufw：SSH / Incus（API・WebUI、:8443）/ ssh2incus は Tailscale 経由のみ許可。コンテナ（`incusbr0`）への転送も `tailscale0` からだけ許可し、有効化のあとに `incusbr0` のサブネットを Tailscale で広告する（サブネットルーター） |
 
 ## 前提
 
@@ -70,6 +70,7 @@ scripts/pi-status.sh ufw             # 状態の読み取り（サブコマン�
 1. **Tailscale**：認証キーを使わなかった場合はラズパイで `sudo tailscale up` を実行します。そのあと管理画面で、このマシンの「Disable key expiry」を選びます
 2. **クライアント証明書（WebUI・API 用）**（WebUI は `incus` のとき）：母艦PCで `./scripts/make-ui-cert.sh pi@<ラズパイ>` を実行し、できた `certs/incus-ui.pfx` をブラウザに読み込みます（詳細は下）
 3. **以降の作業は Tailscale 経由で**：`inventory.yml` の `ansible_host` を Tailscale のホスト名に変えます
+4. **サブネットルートの承認**（`tailscale_advertise_incus_subnet` を `true` にしたとき）：Tailscale の管理画面でルートを承認します（手順は「Mac からコンテナに届かせる（サブネットルーター）」）
 
 `incus` のとき、WebUI は `https://<ラズパイのTailscale名>:8443` で開けます。`incus-base` では WebUI は入りませんが、Incus の API は `incus_https_address`（:8443）で待ち受け、ufw も `tailscale0` からの 8443 を許可します。`make-ui-cert.sh` で登録した証明書は、母艦PCからの `incus remote add` などにも使えます。
 
@@ -154,7 +155,7 @@ incus_instances:
   - ssh2incus との使い分け：ssh2incus は、ラズパイ本体のユーザーで認証してインスタンスに入る別の経路です。ここで入れる sshd は、インスタンスの中のユーザー（`instance_user`）と `instance_ssh_keys` の鍵で直接入る経路です
   - 鍵認証だけです（パスワード認証・キーボードインタラクティブ認証は無効、root では入れません）。vendor-data の `write_files` で、sshd の drop-in `/etc/ssh/sshd_config.d/00-pi-container.conf` を置いて設定します
   - 作成時に apt で取得します（Debian 公式ミラー。`docker: true` の取得元と同じ）。ネットワークが要り、Raspberry Pi では cloud-init の完了が延びます。オフラインだと package のモジュールが error になります（ユーザー・鍵などは済みます）
-  - 届く範囲：sshd はインスタンスの incusbr0 側の IP（コンテナは eth0）の 22 番で待ち受け、ラズパイ本体・ほかのインスタンス・Incus のサブネットへの経路を足した LAN から届きます（インスタンスの中のサービス全般と同じで、絞るのは #6）。`instance_ssh_keys` の鍵は NOPASSWD の sudo を持つユーザーのものなので、漏れるとインスタンスの中の root を取られます
+  - 届く範囲：sshd はインスタンスの incusbr0 側の IP（コンテナは eth0）の 22 番で待ち受け、ラズパイ本体・ほかのインスタンス・tailnet の端末（サブネットルーターとして広告し、承認したとき。下の「Mac からコンテナに届かせる」）から届きます。LAN からは、コンテナへの転送が止まっているので届きません。`instance_ssh_keys` の鍵は NOPASSWD の sudo を持つユーザーのものなので、漏れるとインスタンスの中の root を取られます
   - ホスト鍵は cloud-init の ssh モジュールか、openssh-server のインストール時に作られます（`images:debian/13/cloud` で、新しく作ったときにホスト鍵が作られ sshd が起動することを確かめました。ほかのイメージは確かめていません）
 - **cloud-init**：`/cloud` でないイメージでは、`instance_*` のユーザー・鍵・タイムゾーン・ロケールが効かず、SSH サーバーも入りません（`profiles` に default を含めないときも、`openssh-server` は入りません）。`config` に自分の `cloud-init.user-data` を書いて `packages` を使うと、vendor-data の `packages` が負けるので、`openssh-server` も自分で書いてください（プレイブックは確かめません）。`#cloud-config` で始まる（先頭の空白・空行を除き、大文字・小文字も区別しません）user-data の行頭（インデントなし）に `write_files` キーか `ssh_pwauth` キーを書くと、反映の最初で止まります。`write_files` は、cloud-init がトップレベルのキー単位で user-data を勝たせるので、vendor-data の sshd の drop-in とロケールの設定が消え、パスワード認証が有効な Debian 既定の sshd が開きうるためです。`ssh_pwauth` は、cloud-init が openssh-server より先に sshd_config を 1 行で作り、標準の設定（Include）が入らず drop-in が読まれなくなるためです（`true` ならパスワード認証が開きます）。ファイルを書きたいときは `runcmd` などで書いてください。`#cloud-config` 以外の形式（`#include`・multipart・シェルスクリプトなど）や、`{write_files: ...}`・YAML のアンカー、マージキー（`<<`）、明示キー（`?`）など行頭以外でキーを作る書き方は検証の対象外で、その場合も drop-in などが消えうるので注意してください。また、`config` に `cloud-init.vendor-data` と、Incus の旧形式のキー `user.user-data`・`user.vendor-data` は書けません（値を見ずに、反映の最初で止まります）。`cloud-init.vendor-data`・`user.vendor-data` は、default プロファイルの vendor-data を丸ごと上書きし、ユーザー・鍵・sshd の drop-in・ロケール・タイムゾーンが消えるためです。`user.user-data` は、上の `write_files` の検証を迂回できるためです（user-data は `cloud-init.user-data` に書いてください）。代わりに `instance_*` の変数で設定するか、`cloud-init.user-data` に（`write_files`・`ssh_pwauth` 以外で）書いてください。なお、cloud-init で作られるユーザーは、既存の vendor-data の設定で NOPASSWD の sudo を持ちます（`profiles` に default を含むとき（既定）は、変数で作ったコンテナも同じです）
 - **初回は一覧を空で反映するのがおすすめ**：`incus_instances` は空のまま反映し、ufw が有効になってから足して、もう一度反映してください。作成が失敗すると `firewall` まで進まず、ufw が無効のまま残るためです。失敗したときは直して流し直せば、残りのインスタンスと以降のロールが適用されます。プロファイルやイメージが見つからないときは、事前には確かめず `incus launch` の失敗で止まります。作れた分は残ります
@@ -190,10 +191,8 @@ incus exec <name> -- docker info | grep 'Storage Driver'
 - **`hello-world` の注記**：Docker Hub からイメージを取得し、署名は確かめません。取得するのはインスタンスの中だけで、プレイブックは取得しません
 - **`instance_user` がいれば `docker` グループに入ります**。このグループは中で root 相当です。default プロファイル（既定）の vendor-data で作ったユーザーは、もともと NOPASSWD の sudo を持つので、権限は増えません。default を含めないプロファイルで sudo なしの同名ユーザーを作った場合は、`docker` グループでインスタンス内の root 相当になります
 - **失敗したとき**：まず `incus exec <name> -- cloud-init status --long` で、失敗したモジュールを見ます。ロケールの修正より前に作ったインスタンスで、errors が locale だけなら Docker は入っています。中で `/etc/locale.gen` の該当行のコメントを外し（例：`sudo sed -i 's/^# *\(ja_JP\.UTF-8 UTF-8\)$/\1/' /etc/locale.gen`）、`sudo locale-gen` と `sudo update-locale LANG=ja_JP.UTF-8` を実行すれば済みます（`ja_JP.UTF-8` は `group_vars/all.yml` の `locale` の値に読み替えます。status は error のまま残ります）。パッケージの失敗なら、`cloud-init status` が `error` や `degraded` のとき、中で `sudo apt-get install docker.io docker-compose` を実行し、続けて `sudo usermod -aG docker <instance_user>` も実行します（手でパッケージを入れただけでは、グループへの追加が済んでいないことがあります）。作り直すほうが確実で、作り直してよいなら、`incus delete --force <name>` のあとでプレイブックを流し直します（中のデータは消えます）
-- **ラズパイ本体の ufw は回避されません**（設計上。実機では未確認）：インスタンスの中の Docker の iptables は、インスタンスのネットワーク名前空間の中にとどまり、本体の ufw のルールは書き換えません。ただし、Docker で公開したポート（`-p 8080:80` など）は、インスタンスの incusbr0 側の IP で待ち受けるので、ラズパイ本体とほかのインスタンスから届きます。さらに、既存の ufw の転送のルール（incusbr0 への転送を送信元を絞らずに許可する `route allow out on incusbr0`）のため、Incus のサブネットへの経路を足した LAN の端末からも届きます。「Tailscale 経由でだけ入れる」という前提は、インスタンスの中のサービスには成り立ちません（インスタンスの sshd も同じで、incusbr0 の IP の 22 番で待ち受け、同じ範囲から届きます。鍵認証だけです）。ufw の転送ルールの見直し（incusbr0 への転送を LAN から許さないように絞ること）は #6 で扱います
+- **ラズパイ本体の ufw は回避されません**（設計上。実機では未確認）：インスタンスの中の Docker の iptables は、インスタンスのネットワーク名前空間の中にとどまり、本体の ufw のルールは書き換えません。ただし、Docker で公開したポート（`-p 8080:80` など）は、インスタンスの incusbr0 側の IP で待ち受けるので、ラズパイ本体とほかのインスタンスから届きます。さらに、サブネットルーターとして広告して承認していれば、tailnet の端末（Mac など）からも届きます。ufw の転送は `tailscale0` からだけ許可していて、LAN からは届きません（インスタンスの sshd も同じで、incusbr0 の IP の 22 番で待ち受け、同じ範囲から届きます。鍵認証だけです）。Docker で公開したポートを Mac などから届かせる方法は、「Mac からコンテナに届かせる（サブネットルーター）」を参照してください
 - **イメージの取得は書き込みが多い**ので、SD カードより USB SSD と、十分な電源を使うのが望ましいです
-- Docker で公開したポートを Mac など外から届かせる方法も #6 で扱います
-
 #### ssh2incus で入る
 
 ssh2incus を入れた場合の接続方法：
@@ -201,6 +200,81 @@ ssh2incus を入れた場合の接続方法：
 ```bash
 ssh -p 2222 <インスタンス内ユーザー>@<インスタンス名>~<ホストのユーザー>@<ラズパイ>
 ```
+
+## Mac からコンテナに届かせる（サブネットルーター）
+
+ラズパイを Tailscale のサブネットルーターにし、コンテナのネットワーク（`incusbr0` の IPv4 のサブネット）を tailnet に広告します。承認すると、Tailscale につないだ Mac から、コンテナの IP に SSH でも Web でも（任意のポートで）届きます。コンテナの中で Docker を動かして `-p 8080:80` と公開したポートも、コンテナの IP の 8080 番でそのまま届きます。
+
+### 変数
+
+`group_vars/all.yml` に次を書きます。
+
+```yaml
+tailscale_advertise_incus_subnet: true
+```
+
+- `group_vars/all.example.yml` の値は `true` ですが、プレイブックは未定義なら `false` として扱います。すでに反映済みの `group_vars/all.yml` には自分で書き足してください（書き足すまで広告しません）
+- この変数が制御するのは、Tailscale での広告だけです。`false`・未定義のときは、広告のタスクは何もしません。広告の停止は手作業です（下の「広告を止める」）。ufw の転送のルールの入れ替え（LAN からコンテナへの転送を止める）は、この変数に関係なく、反映のたびに行います。LAN からコンテナに届かせていた使い方は、届かなくなります
+- 広告するのは IPv4 だけです。広告するのは、プレフィックス長が 16〜30 で、RFC1918 の範囲（10.0.0.0/8・172.16.0.0/12・192.168.0.0/16）の中にあるサブネットだけです。外れたときは、理由を表示して広告を飛ばします
+- `incusbr0` の IPv4 が取れないとき（Incus が未導入の初回のドライランなど）と、Tailscale が未ログインのときも、広告を飛ばして理由を表示します。ログインの判定は、`firewall` の中で `tailscale status --json` を読み直して行うので、同じ実行でログインした直後でも広告します（ドライランでは、この実行でログインする予定のときは飛ばします。ログインしたあとに流し直します）
+- `tailscale debug prefs` が読めない、または出力の形が違うときは、`tailscale set` を実行せずに中止し、手動のコマンドを案内します
+- 反映（`ansible-playbook site.yml -K`）で、ufw の転送のルールを入れ替え、`tailscale set --advertise-routes=<サブネット>` を実行します。すでに広告しているほかのルートは残します。ドライランでは「<サブネット> を広告します」と changed で出ます
+- Incus のファイアウォールドライバが nftables でないと、反映を中止します（ドライバが xtables だと、Incus が `incusbr0` への転送を ufw より先に通し、LAN からコンテナに届いてしまうため）。確認は、ラズパイで `incus info | grep firewall` を実行し、`firewall: nftables` と出ることを見ます。この確認は変数に関係なく、ufw を有効にしたあとに行います。`firewall:` の値が取れないときや、反映のときに `incus info` が失敗したときも中止します。ドライランで Incus が未導入のときだけ飛ばします
+- ラズパイを再起動したあとは、`incus info | grep firewall` で nftables のままか確かめるか、ドライランを流し直してください
+- 広告したあとに Tailscale にログインし直す（鍵の期限切れなど）ときは、`tailscale up` が既定でない設定をすべて指定しないと止まるので、`sudo tailscale up --advertise-routes=<サブネット>` を使います（ほかに既定でない設定があれば、それも付けます）。`TS_AUTHKEY` で流し直すときも、`tailscale` ロールの `tailscale up` が止まることがあります。そのときは、手で上のコマンドでログインしてから、もう一度反映します
+
+### 管理画面での承認
+
+広告しただけでは使えません。Tailscale の管理画面（Machines）で、このラズパイの「Edit route settings」を開き、サブネットにチェックを入れて承認します。Mac 側は、Tailscale の設定で「Use Tailscale subnets」が有効であることを確かめてください。
+
+### コンテナの IP を調べる・固定する
+
+ラズパイで `incus list` を実行すると、各コンテナの IPv4 が出ます。Mac から `ssh <instance_user>@<コンテナの IP>`、Web なら `curl http://<コンテナの IP>:8080` のように届きます。
+
+IP は DHCP で配られるので変わることがあります。固定するときは、ラズパイで次を実行します（プレイブックでは扱いません）。
+
+```bash
+incus config device override <名前> eth0 ipv4.address=10.x.y.z
+```
+
+`10.x.y.z` は `incusbr0` のサブネットの中の、使っていない IP にします。
+
+### 届く範囲
+
+- 届くのは tailnet の端末だけです。LAN の端末や、`ssh_allow_cidrs` の範囲からは届きません。コンテナへの転送は `tailscale0` から入ってくる通信だけを許可し、LAN から `incusbr0` への転送は止めます。これまで LAN から届いていたコンテナへの通信は止まります。コンテナから外への通信、DHCP・DNS、ラズパイ本体からコンテナへの通信は変わりません
+- 承認すると、Tailscale の ACL が許す範囲の端末から、すべてのコンテナのすべてのポートに届きます。既定のポリシー（`"src": ["*"]` から `"dst": ["*:*"]`）のままだと、tailnet の全端末が対象です。承認の前に確認してください
+- ポートを絞るのは、ufw ではできません（Tailscale を既定の設定で使っている場合。tailscaled の netfilter が `ts-forward` で `tailscale0` からの転送を先に通すため。詳しくは [docs/architecture.md](docs/architecture.md)）。必要なら Tailscale の ACL で絞ります。絞るときは、既定の全許可のルールを外すか狭めたうえで、次のようなルールに置き換えます。管理画面の Access controls で、たとえば次のように書きます（`10.x.y.0/24` は `incusbr0` のサブネット、`<Mac のタグまたはユーザー>` は自分の環境の値に読み替えます）。ACL の変更は任意です。次の 2 つは、ポリシーの `"acls": [ ... ]` の配列に並べる要素です（配列の囲みは書いていません）
+
+```json
+{
+  "action": "accept",
+  "src": ["<Mac のタグまたはユーザー>"],
+  "dst": ["10.x.y.0/24:22,8080"]
+},
+{
+  "action": "accept",
+  "src": ["<Mac のタグまたはユーザー>"],
+  "dst": ["<ラズパイのタグ、Tailscale の IP、または hosts の別名>:22,8443,2222"]
+}
+```
+
+2 つ目はラズパイ本体への許可です（SSH の 22、WebUI の 8443、ssh2incus の 2222。ポートは自分の設定に合わせます）。既定の全許可を外すと、Mac からラズパイ本体にも届かなくなるので、ラズパイ本体への許可も残してください。`ssh_allow_cidrs` が空の構成では、外すと一時的に入れなくなります（ACL は管理画面から戻せます）。
+
+### 広告を止める
+
+変数を `false` にしても、広告は止まりません。ラズパイで次を実行し、そのあと管理画面でもルートの承認を外します。
+
+```bash
+sudo tailscale set --advertise-routes=
+```
+
+ほかのルートも広告しているときは、残したいルートをカンマ区切りで渡してください。
+
+### 注意
+
+- `incusbr0` のサブネットが、Mac 側の LAN のサブネットと重なると、経路が壊れます（プレイブックは重なりを確かめません）。重なるときは、ラズパイで `incus network set incusbr0 ipv4.address=10.x.y.1/24` のようにサブネットを変えます（コンテナの IP が変わり、DHCP が配り直すので、変更前に影響を確かめてください）。変えたあとにもう一度反映すると、新しいサブネットを広告に足します。古いサブネットのルートは自動では消えないので、上の「広告を止める」の手順で整理します
+- コンテナの名前で引く DNS（`<名前>.incus` など）は範囲外です。IP で接続してください
+- ラズパイ側の IP 転送（`net.ipv4.ip_forward`）が 1 でないと届きません。通常は Incus が 1 にしますが、そうでなければ反映時に警告を出します
 
 ## ラズパイ本体の Docker を外す（1 回だけ・手作業）
 

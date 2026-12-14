@@ -1,0 +1,193 @@
+---
+# 変数が false・未定義なら何もしない（広告の停止は手作業）
+- name: incusbr0 の IPv4 アドレスを読む
+  ansible.builtin.command: incus network get incusbr0 ipv4.address
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: firewall_incus_v4
+  when: tailscale_advertise_incus_subnet | default(false) | bool
+
+- name: incusbr0 の IPv4 アドレスを取り出す
+  ansible.builtin.set_fact:
+    firewall_incus_addr: >-
+      {%- set v4 = firewall_incus_v4.stdout | default('') | trim -%}
+      {%- if firewall_incus_v4.rc | default(1) == 0 and v4 is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$') -%}
+        {{ v4 }}
+      {%- endif -%}
+  when: tailscale_advertise_incus_subnet | default(false) | bool
+
+# 10.1.2.1/24 -> 10.1.2.0/24（ホスト部が残ると tailscale set がエラーになる）。
+# プレフィックス長 16〜30 で、RFC1918（10/8・172.16/12・192.168/16）の中にあるものだけ広告する
+- name: incusbr0 のサブネットを求める
+  ansible.builtin.set_fact:
+    firewall_incus_subnet: >-
+      {%- set v4 = firewall_incus_addr -%}
+      {%- if v4 != '' -%}
+        {%- set a = v4.split('/')[0].split('.') | map('int') | list -%}
+        {%- set prefix = v4.split('/')[1] | int -%}
+        {%- set private = a[0] == 10 or (a[0] == 172 and 16 <= a[1] <= 31) or (a[0] == 192 and a[1] == 168) -%}
+        {%- if 16 <= prefix <= 30 and a | max <= 255 and private -%}
+          {%- set ip_int = ((a[0] * 256 + a[1]) * 256 + a[2]) * 256 + a[3] -%}
+          {%- set size = 2 ** (32 - prefix) -%}
+          {%- set net = (ip_int // size) * size -%}
+          {{ (net // 16777216) % 256 }}.{{ (net // 65536) % 256 }}.{{ (net // 256) % 256 }}.{{ net % 256 }}/{{ prefix }}
+        {%- endif -%}
+      {%- endif -%}
+  when: tailscale_advertise_incus_subnet | default(false) | bool
+
+- name: incusbr0 の IPv4 が取れないので広告を飛ばす
+  ansible.builtin.debug:
+    msg: >-
+      incusbr0 の IPv4 アドレスが取れないため、サブネットの広告を飛ばします
+      （Incus を入れる前のドライランなど）。Incus を入れたあとに流し直してください。
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_addr == ''
+
+- name: incusbr0 のサブネットが広告の条件に合わないので広告を飛ばす
+  ansible.builtin.debug:
+    msg: >-
+      incusbr0 のアドレス {{ firewall_incus_addr }} は、プレフィックス長が 16〜30 で
+      RFC1918（10.0.0.0/8・172.16.0.0/12・192.168.0.0/16）の中にあるという条件に合わないため、
+      サブネットの広告を飛ばします。
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_addr != ''
+    - firewall_incus_subnet == ''
+
+# tailscale ロールの tailscale_running は tailscale up の前の値なので使わず、ここで読み直す
+# （同じ実行でログインした直後も広告できる）。check モードで、この実行でログインする予定のときは未ログインとして扱う
+- name: Tailscale のログイン状態を読む
+  ansible.builtin.command: tailscale status --json
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  no_log: true
+  register: firewall_ts_status
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+
+- name: Tailscale のログイン状態を判定
+  ansible.builtin.set_fact:
+    firewall_ts_running: >-
+      {{ firewall_ts_status.rc == 0
+         and firewall_ts_status.stdout is regex('^\s*\{')
+         and ((firewall_ts_status.stdout | from_json).BackendState | default('')) == 'Running' }}
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+
+- name: Tailscale が未ログインなので広告を飛ばす（ログインしてから再実行）
+  ansible.builtin.debug:
+    msg: >-
+      Tailscale が未ログインのため、サブネットの広告を飛ばします。
+      ログインしたあと再実行すると広告します。
+      広告したあとにログインし直すときは sudo tailscale up --advertise-routes={{ firewall_incus_subnet }} を使ってください
+      （tailscale up は既定でない設定をすべて指定しないと止まるため、ほかにも既定でない設定があればそれも付けます）。
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+    - not (firewall_ts_running | bool)
+
+# 出力にログイン名などが含まれるので no_log。中止の判定は直後の assert で行う
+- name: Tailscale の設定（広告中のルート）を読む
+  ansible.builtin.command: tailscale debug prefs
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  no_log: true
+  register: firewall_ts_prefs
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+    - firewall_ts_running | bool
+
+- name: tailscale debug prefs の出力を確認
+  ansible.builtin.assert:
+    that:
+      - firewall_ts_prefs.rc == 0
+      - firewall_ts_prefs.stdout is regex('^\s*\{')
+      - >-
+        (firewall_ts_prefs.stdout | from_json).AdvertiseRoutes | default(none) is none
+        or ((firewall_ts_prefs.stdout | from_json).AdvertiseRoutes is sequence
+            and (firewall_ts_prefs.stdout | from_json).AdvertiseRoutes is not string
+            and (firewall_ts_prefs.stdout | from_json).AdvertiseRoutes is not mapping)
+    quiet: true
+    fail_msg: >-
+      tailscale debug prefs を読めない、または出力の形が想定と違うため（終了コード: {{ firewall_ts_prefs.rc }}）、
+      tailscale set を実行せずに中止します。
+      JSON の解析エラーで止まった場合も、同じ手順で手動で設定してください。
+      ラズパイで sudo tailscale set --advertise-routes={{ firewall_incus_subnet }} を手で実行してください
+      （すでに広告しているルートがあるときは、カンマ区切りで足します）。
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+    - firewall_ts_running | bool
+
+# exit node（0.0.0.0/0, ::/0）は tailscale set が別に保つので除く
+- name: 広告するルートを組み立てる
+  ansible.builtin.set_fact:
+    firewall_ts_routes: >-
+      {{ (firewall_ts_prefs.stdout | from_json).AdvertiseRoutes | default([], true)
+         | reject('in', ['0.0.0.0/0', '::/0']) | list }}
+  no_log: true
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+    - firewall_ts_running | bool
+
+- name: 広告するルートの新しい一覧を作る
+  ansible.builtin.set_fact:
+    firewall_ts_routes_new: "{{ firewall_ts_routes + [firewall_incus_subnet] }}"
+  no_log: true
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+    - firewall_ts_running | bool
+
+- name: サブネットを広告（管理画面での承認が必要）
+  ansible.builtin.command:
+    argv:
+      - tailscale
+      - set
+      - "--advertise-routes={{ firewall_ts_routes_new | join(',') }}"
+  changed_when: true
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+    - firewall_ts_running | bool
+    - firewall_incus_subnet not in firewall_ts_routes
+    - not ansible_check_mode
+
+- name: サブネットを広告する予定（check モード）
+  ansible.builtin.debug:
+    msg: "{{ firewall_incus_subnet }} を広告します（管理画面での承認が必要）"
+  changed_when: true
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+    - firewall_ts_running | bool
+    - firewall_incus_subnet not in firewall_ts_routes
+    - ansible_check_mode
+
+- name: IPv4 転送の状態を読む
+  ansible.builtin.command: sysctl -n net.ipv4.ip_forward
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: firewall_ip_forward
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+
+- name: IPv4 転送が無効なら警告
+  ansible.builtin.debug:
+    msg: >-
+      net.ipv4.ip_forward が 1 ではありません。サブネットを広告しても転送されません
+      （通常は Incus が 1 にします）。
+  when:
+    - tailscale_advertise_incus_subnet | default(false) | bool
+    - firewall_incus_subnet != ''
+    - firewall_ip_forward.stdout | default('') | trim != '1'
