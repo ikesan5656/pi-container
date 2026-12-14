@@ -13,6 +13,26 @@ ssh_allow_cidrs:
 # 誤判定で止まるときだけ false にする（IPv6 の LAN から接続している、など）
 ssh_lockout_check: true
 
+# プレイブックが入れていない ufw の受信の許可ルール（手作業で足したものなど）のうち、残すものを書く。
+# 書いていないルールは、反映のたびに「管理外」として警告に出る（自動では消さない。消すコマンドも表示される）。
+# 使える項目（要素は辞書。port か src のどちらかは必須。interface を書くときは port も必須）:
+#   port: ポート番号。範囲は引用符で囲む（"8000:8100"。proto が必須。引用符なしだと数値に化けることがある）
+#   proto: tcp か udp（省略すると両方）
+#   interface: 受信インターフェース（指定すると in 向きのルールになる。port も必須）
+#   src: 接続元（IPv4 か IPv6、CIDR 可。プレフィックス長 0 は不可。省略するとすべての接続元。IPv6 は省略した正規の形で書く）
+#   rule: allow か limit（省略すると allow）
+# 接続元を限らないルールは、LAN などから届く範囲が環境しだい（ルーターのポート開放など）なので、src や interface: tailscale0 で絞るのを勧める
+# 書き方の誤りは、ラズパイに何か入れる前（base の先頭）に止まる
+ufw_extra_rules: []
+# ufw_extra_rules:
+#   - { port: "22", proto: tcp }   # 接続元を限らない例（絞るなら src を付ける）
+#   - { port: "80", proto: tcp }
+#   - { port: 443 }
+#   - { port: "8080", proto: tcp }
+#   - { interface: wg0, port: "51820", proto: udp }   # interface だけのルール（wg0 の全ポート許可など）は書けない
+#   - { port: "3000", proto: tcp, src: 192.168.1.0/24 }
+#   - { port: "8080", proto: tcp, interface: tailscale0 }
+
 # 空なら Tailscale のログインは手動（sudo tailscale up）
 tailscale_authkey: "{{ lookup('env', 'TS_AUTHKEY') }}"
 

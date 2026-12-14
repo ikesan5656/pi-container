@@ -1,4 +1,8 @@
 ---
+# ufw に触れる前に、変数の書き間違いで止める
+- name: ufw_extra_rules を確認
+  ansible.builtin.import_tasks: extra_rules_validate.yml
+
 - name: SSH の接続元を確認（ufw で締め出さないため）
   ansible.builtin.command: printenv SSH_CONNECTION
   become: false
@@ -129,6 +133,17 @@
     proto: tcp
   loop: "{{ ssh_allow_cidrs }}"
 
+# ユーザーが残すと決めた受信の許可。方針（tailscale0 だけ＋ssh_allow_cidrs）の例外で、ロックアウトの確認には使わない
+- name: 変数で足す受信の許可（ufw_extra_rules）
+  community.general.ufw:
+    rule: "{{ item.rule | default('allow') }}"
+    direction: "{{ 'in' if item.interface is defined else omit }}"
+    interface: "{{ item.interface | default(omit) }}"
+    src: "{{ item.src | default(omit) }}"
+    port: "{{ (item.port | string) if item.port is defined else omit }}"
+    proto: "{{ item.proto | default(omit) }}"
+  loop: "{{ ufw_extra_rules | default([], true) }}"
+
 - name: incusbr0 を許可（インスタンスの DHCP/DNS）
   community.general.ufw:
     rule: allow
@@ -187,6 +202,132 @@
       入口を限らない incusbr0 への転送のルールが残っています（LAN からコンテナに届くおそれがあります）。
       意図したものでなければ ufw delete で消してください: {{ firewall_ufw_leftover | join(' / ') }}
   when: firewall_ufw_leftover | length > 0
+
+# プレイブックが入れる受信の許可を、ufw show added と同じ書式に直す。
+# ・インターフェースも送信元もなく port があれば短い形（ufw allow 22/tcp）、それ以外は長い形
+#   （ufw allow in on X from S to any port P proto T。any の側は省く）
+# ・送信元の IPv4 はネットワークアドレスにそろえ、/32・/128 は外す（ufw が正規化するため）
+- name: プレイブックが入れる受信の許可を ufw show added の書式にそろえる
+  ansible.builtin.set_fact:
+    firewall_managed_raw: >-
+      {%- macro addr(raw) -%}
+        {%- set a = raw | string | lower | trim -%}
+        {%- if a == '' or a in ['0.0.0.0/0', '::/0'] -%}
+          any
+        {%- elif ':' in a -%}
+          {{ a | regex_replace('/128$', '') }}
+        {%- elif not (a.split('/')[0] is match('^[0-9]{1,3}(\.[0-9]{1,3}){3}$')
+                      and (a.split('/') | length == 1
+                           or (a.split('/') | length == 2 and a.split('/')[1] is match('^[0-9]{1,2}$') and a.split('/')[1] | int <= 32))) -%}
+          {{ a }}
+        {%- else -%}
+          {%- set c = a.split('/') -%}
+          {%- set p = (c[1] | int) if c | length > 1 else 32 -%}
+          {%- set o = c[0].split('.') | map('int') | list -%}
+          {%- set ip = ((o[0] * 256 + o[1]) * 256 + o[2]) * 256 + o[3] -%}
+          {%- set size = 2 ** (32 - p) -%}
+          {%- set net = (ip // size) * size -%}
+          {%- if p > 0 -%}
+            {{ net // 16777216 }}.{{ (net // 65536) % 256 }}.{{ (net // 256) % 256 }}.{{ net % 256 }}{{ '/' ~ p if p < 32 else '' }}
+          {%- else -%}
+            any
+          {%- endif -%}
+        {%- endif -%}
+      {%- endmacro -%}
+      {%- macro fmt(r) -%}
+        {%- set rule = r.get('rule', 'allow') -%}
+        {%- set s = addr(r.get('src', '')) | trim -%}
+        {%- set s = '' if s == 'any' else s -%}
+        {%- set i = r.get('interface', '') -%}
+        {%- set p = r.get('port', '') | string -%}
+        {%- set t = r.get('proto', '') -%}
+        {%- if i == '' and s == '' and p != '' -%}
+          ufw {{ rule }} {{ p }}{{ '/' ~ t if t != '' else '' }}
+        {%- else -%}
+          ufw {{ rule }}{{ ' in on ' ~ i if i != '' else '' }}{{ ' from ' ~ s if s != '' else '' }}
+          {{- ' to any port ' ~ p if p != '' else '' }}{{ ' proto ' ~ t if t != '' else '' }}
+        {%- endif -%}
+      {%- endmacro -%}
+      {%- set ns = namespace(rules=[], cidr=[]) -%}
+      {%- for port in ['22', incus_https_address.split(':') | last, ssh2incus_port | string] -%}
+        {%- set ns.rules = ns.rules + [fmt({'interface': 'tailscale0', 'port': port, 'proto': 'tcp'}) | trim] -%}
+      {%- endfor -%}
+      {%- for cidr in (ssh_allow_cidrs | default([], true)) -%}
+        {%- set ns.rules = ns.rules + [fmt({'src': cidr, 'port': '22', 'proto': 'tcp'}) | trim] -%}
+        {%- set ns.cidr = ns.cidr + [addr(cidr) | trim] -%}
+      {%- endfor -%}
+      {%- set ns.rules = ns.rules + [fmt({'interface': 'incusbr0'}) | trim] -%}
+      {%- for r in (ufw_extra_rules | default([], true)) -%}
+        {%- set ns.rules = ns.rules + [fmt(r) | trim] -%}
+      {%- endfor -%}
+      {{ {'rules': ns.rules, 'cidr': ns.cidr} | to_json }}
+
+# ansible-core の版によって、上の結果が文字列のまま残ることがあるので、型を見て一覧にそろえる
+# （文字列のままだと reject('in', ...) が部分文字列の比較になり、広い許可が警告から抜ける）
+- name: ufw show added の書式にそろえた一覧の型をそろえる
+  ansible.builtin.set_fact:
+    firewall_managed_rules: "{{ (firewall_managed_raw | from_json if firewall_managed_raw is string else firewall_managed_raw)['rules'] }}"
+    firewall_ssh_cidr_addrs: "{{ (firewall_managed_raw | from_json if firewall_managed_raw is string else firewall_managed_raw)['cidr'] }}"
+
+# 送信（out）と route・deny・reject は対象外。comment は照合で除く
+- name: プレイブックが入れていない受信の許可ルールを探す
+  ansible.builtin.set_fact:
+    firewall_ufw_unmanaged_all: >-
+      {{ (firewall_ufw_added_after.stdout_lines
+          | map('trim')
+          | select('match', '^ufw (allow|limit) ')
+          | reject('match', '^ufw (allow|limit)( log| log-all)? out( |$)')
+          | map('regex_replace', '\s+comment \x27.*\x27$', '')
+          | reject('in', firewall_managed_rules)
+          | unique
+          | list) }}
+
+# 管理外の行のうち、プレイブックの固定のルールと似た行（書式の推論がずれただけかもしれない行）は、消すコマンドを出さずに分ける。
+# 判定は行全体の正規表現と完全一致で行う（部分文字列では比べない）
+# ・tailscale0: 22・WebUI・ssh2incus のポート／incusbr0: ポートなし
+# ・ssh_allow_cidrs の 22 番: 切り出したアドレスを、ssh_allow_cidrs の各要素を同じ書式にそろえたアドレス
+#   （firewall_ssh_cidr_addrs。ufw_extra_rules の src は含めない）と完全一致で比べる。
+#   IPv6 は正規化していないため、ssh_allow_cidrs に IPv6 が 1 つでもあれば、IPv6 の 22 番の行を固定のルール扱いにする
+- name: 管理外のルールを、消してよいものと固定のルールに似たものに分ける
+  ansible.builtin.set_fact:
+    firewall_ufw_unmanaged: "{{ _split.plain }}"
+    firewall_ufw_unmanaged_fixed: "{{ _split.fixed }}"
+  vars:
+    _ts_ports: "{{ ['22', incus_https_address.split(':') | last, ssh2incus_port | string] | map('regex_escape') | join('|') }}"
+    _cidr_has_v6: "{{ ssh_allow_cidrs | default([], true) | select('search', ':') | list | length > 0 }}"
+    _split: >-
+      {%- set ns = namespace(plain=[], fixed=[]) -%}
+      {%- for line in firewall_ufw_unmanaged_all -%}
+        {%- set hit = namespace(v=false) -%}
+        {%- if line is match('^ufw allow in on tailscale0( from any)? to any port (' ~ _ts_ports ~ ')( proto tcp)?$') -%}
+          {%- set hit.v = true -%}
+        {%- elif line is match('^ufw allow in on incusbr0( from any)?( to any)?$') -%}
+          {%- set hit.v = true -%}
+        {%- elif line is match('^ufw allow from \S+ to any port 22( proto tcp)?$') -%}
+          {%- set a = line | regex_replace('^ufw allow from (\S+) to any port 22( proto tcp)?$', '\\1') -%}
+          {%- if a in firewall_ssh_cidr_addrs or (':' in a and _cidr_has_v6 | bool) -%}{%- set hit.v = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- if hit.v -%}
+          {%- set ns.fixed = ns.fixed + [line] -%}
+        {%- else -%}
+          {%- set ns.plain = ns.plain + [line] -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ {'plain': ns.plain, 'fixed': ns.fixed} }}
+
+# 自動では消さず、中止もしない。削除対象がなく固定のルールに似た行だけのときは、削除の案内を出さない
+- name: プレイブックが入れていない受信の許可ルールがあれば警告
+  ansible.builtin.debug:
+    msg: >-
+      {{ ((['プレイブックが入れていない受信の許可ルールが ' ~ (firewall_ufw_unmanaged | length) ~ ' 件あります（自動では消しません）。'
+          ~ '残すなら group_vars/all.yml の ufw_extra_rules に書き、要らなければ次のコマンドで消してください'
+          ~ '（22 番を消す前に Tailscale か ssh_allow_cidrs から入れることを確かめる。README「ufw の許可ルールを足す」）']
+         + (firewall_ufw_unmanaged | map('regex_replace', '^ufw ', 'sudo ufw delete ') | list))
+            if firewall_ufw_unmanaged | length > 0 else [])
+         + ([('次の行はプレイブックの固定のルール（tailscale0 の 22・WebUI・ssh2incus、ssh_allow_cidrs の 22、incusbr0）と似ているため、'
+              ~ '消すコマンドは出しません。固定のルールと違う許可なら、中身を確かめてから消してください: '
+              ~ (firewall_ufw_unmanaged_fixed | join(' / ')))] if firewall_ufw_unmanaged_fixed | length > 0 else []) }}
+  when: (firewall_ufw_unmanaged | length > 0) or (firewall_ufw_unmanaged_fixed | length > 0)
 
 - name: 既定で送信許可
   community.general.ufw:
