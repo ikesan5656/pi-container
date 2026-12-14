@@ -24,7 +24,7 @@ Raspberry Pi（Raspberry Pi OS Lite 64-bit / Debian 13 trixie / arm64）
 | `tailscale` | 公式スクリプトでのインストール、認証キーがあればログイン                              |
 | `incus`     | Zabbly の鍵（指紋確認のうえで配置）とリポジトリ、Incus（`incus` のときは WebUI も）、preseed による初期化、cloud-init、変数に書いたインスタンスの作成 |
 | `ssh2incus` | `.deb` の取得とインストール、待ち受けポート（`ssh2incus_deb_url` が空なら飛ばす）     |
-| `firewall`  | ufw の許可ルールと有効化、`incusbr0` のサブネットの Tailscale での広告（末尾）        |
+| `firewall`  | ufw の許可ルール（`ufw_extra_rules` で足したものを含む）と有効化、管理外の受信の許可ルールの警告、`incusbr0` のサブネットの Tailscale での広告（末尾） |
 
 ラズパイには Ansible 関連のものを入れない。設定は `site.yml` 1 本で流し、変数は `group_vars/all.example.yml`（各自は `group_vars/all.yml` にコピー）にまとめる。
 
@@ -53,6 +53,23 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - Tailscale 以外の IPv6 の接続元や、接続元が取れないとき（ローカル接続など）は、判定できないので中止する。誤判定で止まるときは `ssh_lockout_check: false` にする
 
 限界として、IP とポートだけで判定し、ufw の現在のルールは読まない。反映済みのラズパイで、古い許可のルールが残っていて実際は届くときでも、`ssh_allow_cidrs` に入らなければ止まることがある（このときも `ssh_lockout_check: false`）。
+
+例外として、`ufw_extra_rules` にユーザーが書いたルールは、上の方針（`tailscale0` だけ＋`ssh_allow_cidrs`）の外にある。利用者が自分の責任で足す許可なので、ロックアウトの確認（`ssh_allow_cidrs` と `tailscale0` のアドレスでの判定）には使わない。22 番を接続元を限らずに書くと、SSH が恒久的に広く開く。既定は空で、example の例もコメントアウトしてある。
+
+### 管理外の受信の許可ルール（警告する・消さない）
+
+ufw に残った、プレイブックが入れていない受信の許可ルール（以前に手で `ufw allow` したものなど）は、LAN などから意図せず届く経路になりうる。そこで `firewall` は、ufw を有効にする前に読み直す `ufw show added` と比べて、管理外のものを警告する。自動では消さない（反映済みのラズパイのルールを勝手に消すと、使っている経路が切れるおそれがあるため）。残すルールは変数 `ufw_extra_rules` に書かせ、要らないルールは、警告に出す `sudo ufw delete ...` でユーザーが消す。
+
+- **対象の範囲**: `allow`・`limit` の受信のルール。`route`（転送）・`deny`・`reject`・送信（`out`）のルールは対象外。送信の判定は正規表現 1 本（`^ufw (allow|limit)( log| log-all)? out( |$)`）で行うので、これで拾えない書式は限界になる。`out` は `log` の前後どちらの順番でも除く（確認した範囲では、実機に該当するルールはない）
+- **書式に直して比べる方式**: プレイブックが入れるルール（`tailscale0` の 22・Incus・ssh2incus、`ssh_allow_cidrs` の 22、`incusbr0`、`ufw_extra_rules`）を、`ufw show added` の行と同じ書式の文字列（`ufw allow in on tailscale0 to any port 22 proto tcp` など）に直し、`show added` の行がその一覧にないものを管理外とする。`interface`・`src` がなくポートだけのときは短い形（`ufw allow 22/tcp`）、それ以外は長い形（`in on` → `from` → `to any port` → `proto`。any の側は省く）にする
+- **アドレスの正規化**: IPv4 は、ufw がホスト部を落とすので、Jinja の整数計算でネットワークアドレスにそろえて比べる（`ssh_allow_cidrs` にホスト部付きの値があっても、誤って警告しないため）。`/32`・`/128` は外し、`0.0.0.0/0`・`::/0` は any（空）とする。IPv6 の省略形の違いやホスト部の違いは正規化しない（`ufw_extra_rules` には省略した正規の形・ネットワークアドレスで書いてもらい、そうでないと警告に出る）。ドット形式のネットマスクなど、正規化できない形は、`ufw_extra_rules` では検証で止める。`ssh_allow_cidrs` の IPv6 も正規化しないので、ネットワークアドレスで書く（ufw の表示と違うと警告に出る。IPv6 で ufw がホスト部を落とすかは未確認）。`ssh_allow_cidrs` では any にせず元の文字列のまま照合する（合わなければ警告に出る側に倒す。any にすると、別のルールと取り違えて警告を見逃すため）
+- **comment の除去**: `show added` の行末の `comment '...'` を除いて比べる。変数のルールは comment なしで入れるので、comment 付きの既存ルールと同じ内容を変数に書くと、1 回 changed になる可能性がある（未確認）
+- **入力の検証は先頭で止める**: `ufw_extra_rules` の書き方の誤り（知らないキー・値の範囲・全許可のルールなど）は、`roles/firewall/tasks/extra_rules_validate.yml` の assert で止める（`incus_instances` の検証と同じ考え方）。検証は `firewall` の先頭に加えて、`base` ロールの先頭でも行う（ラズパイに何かを入れる前に止めるため。`firewall` が最後のロールなので、そこだけだと、ufw が無効のまま残る。ロールの順番は変えない）
+- **書けないルール**: `src` のプレフィックス長 0（`any`・`0.0.0.0/0`・`::/0` のほか `10.0.0.0/0`・`::1/0` なども。ufw が any に正規化し、全許可になるため）とプレフィックスの先頭ゼロは止める。`interface` は `port` と一緒にだけ書ける。`interface` だけのルールは、その経路の全ポートが開き、公開範囲が広がりすぎるため止める。そのため、既存の `ufw allow in on wg0`（wg0 からの全ポート許可）は変数に書けず、警告に出続ける。残すなら、ポートを指定したルール（例 `{ interface: wg0, port: "51820", proto: udp }`）に置き換え、元のルールは警告の `sudo ufw delete ...` で消してもらう
+- **固定のルールに似た行は消すコマンドに入れない**: 管理外の行のうち、行全体が固定のルールの形に完全一致するもの（`tailscale0` は 22・WebUI・ssh2incus のポートの形だけ、`incusbr0` はポートなしの形だけ、`ssh_allow_cidrs` の 22 番はアドレスの完全一致）は、書式の推論の違いで固定のルールが誤って管理外になっているおそれがある。消すとロックアウトや転送の遮断になるので、消すコマンドの一覧から外し、「次の行はプレイブックの固定のルールと似ているため、消すコマンドは出しません。固定のルールと違う許可なら、中身を確かめてから消してください」という趣旨の文言で別の行に出す。それ以外（手で足した `in on incusbr0 to any port 8443`、`from 192.168.0.0/16 to any port 22`、`in on tailscale0` の全ポートなど）は通常の管理外として、消すコマンド付きで出す。`ssh_allow_cidrs` に IPv6 の要素があるときは、IPv6 のアドレスからの 22 番の行も固定のルールに似た行に入れる（IPv6 はホスト部を正規化しないので、ずれても SSH を消すコマンドを出さない）。管理外が 0 件で、固定のルールに似た行だけのときは、案内文を出さない
+- **check モード**: 特別な扱いは要らない。照合先には、変数のルールが実際に入っているかに関係なく入れるので、書いたばかりのルールに当たる既存の行は誤って警告されない。まだないルールは `show added` に出ないので、警告にも出ない
+- **警告の形**: debug で出し、changed にも失敗にもしない。管理外の件数と、1 件 1 行の `sudo ufw delete ...` を出す（固定のルールらしい行は、上のとおり別の行に出す）
+- **限界**: `ufw show added` の書式は推論で、固定のルールが警告に出たら書式の直し方（`fmt`）が違うので直す（動作確認で、固定のルールが、警告（消すコマンドの一覧）にも「似た行」の別行にも 1 件も出ないことを確かめる。書式の推論がずれた固定のルールは、似た行の別行に出るため）。app 名のルール（`ufw allow OpenSSH` など）は変数で書けず、常に警告に出る。IPv6 の省略形の違い・ホスト部の違い、送信・log 付きの特殊な書式は拾えないことがある。変数の書き方の検証は、`base` の先頭が `import_tasks` で `firewall` の `extra_rules_validate.yml` を静的に取り込む（`include_role` だと、ロールの重複排除で `firewall` 側が飛ばされるおそれがあるため使わない）ので、assert は 1 か所だけ直せばよい。`base` 側の取り込みが残っていることを確かめる。community.general.ufw が `from any to any` を付けて実行しても、ufw が正規化する前提に立っている
 
 ### sudo をパスワード必須にする
 
@@ -83,6 +100,7 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - インスタンスの一覧を取る `incus list` は、Incus が未導入の初回ドライランでは失敗するので、既存を空とみなして全件を「作る予定」にする。check モードでは `command` が skipping になるため、作る予定は check モードだけ動く `debug`（`changed_when: true`）で changed として出す
 - 広告のログイン状態は、`firewall` の中で `tailscale status --json`（`check_mode: false`）を読み直して決める（この実行で `tailscale up` したあとでも広告できる）。check モードで、この実行でログインする予定のときは、未ログインとして debug を出して飛ばす
 - 広告の要否は `tailscale debug prefs`（`check_mode: false`）で読んだ `AdvertiseRoutes` で決める。広告する予定は、check モードだけ動く `debug`（`changed_when: true`）で changed として出す。古い ufw のルールを消す要否は、`ufw show added`（`check_mode: false`）で決める（存在しないルールの delete が、毎回 changed に見えるのを防ぐ）
+- 管理外の ufw のルールの警告は、新しく読まず、ufw を有効にする前に読み直した `ufw show added`（`check_mode: false`）を使う。変数のルールは、実在するかに関係なく照合先に入れるので、check モードでも誤警告にならない（詳しくは「管理外の受信の許可ルール」）
 - `docker: true` の既存のインスタンスの中の状態（パッケージ・`docker.service`・`docker` グループ・cloud-init）は、`incus exec` で読んで（`check_mode: false`）足りない予定を判断し、予定は check モードだけ動く `debug`（`changed_when: true`）で changed として出す
 
 ### 冪等性

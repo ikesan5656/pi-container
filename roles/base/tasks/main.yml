@@ -1,4 +1,8 @@
 ---
+# ラズパイに何か入れる前に、ufw_extra_rules の書き間違いで止める（firewall ロールの検証と同じファイルを使う）
+- name: ufw_extra_rules を確認（firewall ロールと同じ検証）
+  ansible.builtin.import_tasks: ../../firewall/tasks/extra_rules_validate.yml
+
 - name: SSH で接続しているユーザーを確認（AllowUsers で締め出さないため）
   ansible.builtin.command: id -un
   become: false
