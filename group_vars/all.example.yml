@@ -16,6 +16,13 @@ ssh_lockout_check: true
 # 空なら Tailscale のログインは手動（sudo tailscale up）
 tailscale_authkey: "{{ lookup('env', 'TS_AUTHKEY') }}"
 
+# true なら incusbr0 のサブネット（IPv4 のみ）を Tailscale のサブネットルートとして広告し、
+# tailnet の端末（Mac など）からコンテナに届くようにする（firewall ロールの最後で実行）
+#   ・Tailscale の管理画面（Machines → Edit route settings）での承認が別に要る
+#   ・false（未定義も false として扱う）なら何もしない。広告を止めるのは手作業
+#     （sudo tailscale set --advertise-routes= と、管理画面で承認を外す）
+tailscale_advertise_incus_subnet: true
+
 # ===== Incus =====
 # incus-base: コンテナのみ・WebUI なし（Pi 3B+/4 等）
 # incus: VM も使える・WebUI あり（Pi 5 等。WebUI の incus-ui-canonical は incus 本体に依存するため）

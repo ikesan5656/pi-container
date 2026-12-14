@@ -10,9 +10,10 @@ CLAUDE.md の「アーキテクチャ」「設計方針」の詳しい説明と�
   ▼
 Raspberry Pi（Raspberry Pi OS Lite 64-bit / Debian 13 trixie / arm64）
   ├─ sshd（鍵認証のみ・root 禁止・AllowUsers）
-  ├─ Tailscale（tailscale0）
+  ├─ Tailscale（tailscale0。サブネットルーターとして incusbr0 のサブネットを広告）
   ├─ Incus（Zabbly の stable リポジトリ）＋ WebUI（`incus` のときだけ incus-ui-canonical。API は :8443）
   │    └─ incusbr0 ── コンテナ／VM（cloud-init で初期ユーザー・鍵）
+  │         ▲ tailscale0 から incusbr0 へだけ転送を許可（Mac などの tailnet の端末が IP で届く）
   ├─ ssh2incus（任意、:2222）
   └─ ufw（受信は既定で拒否）
 ```
@@ -23,7 +24,7 @@ Raspberry Pi（Raspberry Pi OS Lite 64-bit / Debian 13 trixie / arm64）
 | `tailscale` | 公式スクリプトでのインストール、認証キーがあればログイン                              |
 | `incus`     | Zabbly の鍵（指紋確認のうえで配置）とリポジトリ、Incus（`incus` のときは WebUI も）、preseed による初期化、cloud-init、変数に書いたインスタンスの作成 |
 | `ssh2incus` | `.deb` の取得とインストール、待ち受けポート（`ssh2incus_deb_url` が空なら飛ばす）     |
-| `firewall`  | ufw の許可ルールと有効化                                                              |
+| `firewall`  | ufw の許可ルールと有効化、`incusbr0` のサブネットの Tailscale での広告（末尾）        |
 
 ラズパイには Ansible 関連のものを入れない。設定は `site.yml` 1 本で流し、変数は `group_vars/all.example.yml`（各自は `group_vars/all.yml` にコピー）にまとめる。
 
@@ -80,6 +81,8 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - 状態を読むだけのコマンドは `check_mode: false` で実際に実行し、`changed_when: false` で変更扱いにしない
 - check モードでは入っていないパッケージや取得していないファイルに依存する手順（`.deb` のインストールなど）は `when: not ansible_check_mode` で飛ばす
 - インスタンスの一覧を取る `incus list` は、Incus が未導入の初回ドライランでは失敗するので、既存を空とみなして全件を「作る予定」にする。check モードでは `command` が skipping になるため、作る予定は check モードだけ動く `debug`（`changed_when: true`）で changed として出す
+- 広告のログイン状態は、`firewall` の中で `tailscale status --json`（`check_mode: false`）を読み直して決める（この実行で `tailscale up` したあとでも広告できる）。check モードで、この実行でログインする予定のときは、未ログインとして debug を出して飛ばす
+- 広告の要否は `tailscale debug prefs`（`check_mode: false`）で読んだ `AdvertiseRoutes` で決める。広告する予定は、check モードだけ動く `debug`（`changed_when: true`）で changed として出す。古い ufw のルールを消す要否は、`ufw show added`（`check_mode: false`）で決める（存在しないルールの delete が、毎回 changed に見えるのを防ぐ）
 
 ### 冪等性
 
@@ -89,6 +92,8 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - default プロファイルの今の `cloud-init.vendor-data` と `vendor-data.yml.j2` の描画結果を比べ、違うときだけ設定する
 - `incus list --format csv --columns n` を 1 回実行して既存のインスタンス名（VM も含む。default プロジェクト）を取り、`incus_instances` のうちまだないものだけを `incus launch` で作る
 - `tailscale status --json` の `BackendState` が `Running` なら `tailscale up` を飛ばす
+- `tailscale debug prefs` の `AdvertiseRoutes`（`0.0.0.0/0`・`::/0` の exit node は除く）に `incusbr0` のサブネットがなければ、既存のルートとの和集合を `tailscale set --advertise-routes=` で設定する（`set` は渡したルートで置き換えるので、ほかの広告済みのルートを残すため）。`tailscale debug prefs` が失敗した、または出力が JSON でないときは、`tailscale set` を実行せずに中止する
+- `ufw show added` に `ufw route allow out on incusbr0` と完全一致する行があるときだけ、そのルールを `delete` する（`tailscale_advertise_incus_subnet` に関係なく行う）。delete は完全一致の 1 行だけで、ほかの形の消し残しは警告のみ
 - Tailscale は `/usr/bin/tailscale` があれば、インストールスクリプトの取得とインストールの両方を飛ばす（`/tmp` は再起動で消えるため、取得物の有無では判定しない。`creates: /usr/bin/tailscale` は保険で残す）
 
 ### 外部からの取得と秘密の値
@@ -148,7 +153,7 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - **ホスト鍵の順番**: ssh モジュール（init 段階）は、openssh-client があれば鍵を先に作り、openssh-server の postinst はない種類だけ作る。なければ postinst が作る（2026-12-14 に実機で、`images:debian/13/cloud` の新しく作ったコンテナ（docker なしと `docker: true`）で、ホスト鍵が作られ sshd が起動し、cloud-init の errors が空であることを確かめた。ほかのイメージは確かめていない）
 - **入り方**: 母艦PCから `ssh -J <admin_user>@<ラズパイ> <instance_user>@<インスタンスの incusbr0 の IP>`（IP は `incus list <名前> -c n4` の incusbr0 側の IP。コンテナは eth0。`docker: true` でも docker0 の 172.17.0.1 ではない）。鍵認証だけで、root では入れない。ssh2incus（ラズパイ本体のユーザーで認証してインスタンスに入る）とは別の経路で、こちらはインスタンスの中のユーザー（`instance_user`）と `instance_ssh_keys` の鍵で直接入る
 - **取得元**: 作成時に apt で Debian 公式ミラーから取得する（docker の user-data と同じ取得元で、新しい取得元・署名鍵は足さない）。ネットワークが要り、Pi では cloud-init の完了が延びる。オフラインだと package のモジュールが error になる（ユーザー・鍵などは済む）
-- **届く範囲（#6）**: sshd はインスタンスの incusbr0 の IP の 22 番で待ち受け、ラズパイ本体・ほかのインスタンス・Incus のサブネットへの経路を足した LAN から届く（ufw の `route allow out on incusbr0`）。インスタンスの中のサービス全般と同じで、絞るのは #6。`instance_ssh_keys` の鍵は NOPASSWD の sudo を持つユーザーのもので、漏れるとインスタンス内の root になる
+- **届く範囲（#6）**: sshd はインスタンスの incusbr0 の IP の 22 番で待ち受け、ラズパイ本体・ほかのインスタンス・tailnet の端末（サブネットルーターとして広告・承認したとき）から届く。LAN からは、ufw の転送を `tailscale0` からだけに絞ったので届かない（「Mac からコンテナへの経路」）。`instance_ssh_keys` の鍵は NOPASSWD の sudo を持つユーザーのもので、漏れるとインスタンス内の root になる
 - **default プロファイルが 1 回書き換わる**: 既定値でも vendor-data の描画結果が変わるので、この変更の最初の反映で default プロファイルが 1 回書き換わる（新しく作るインスタンスにだけ効く）。既存のインスタンスには入らない（中で `sudo apt install openssh-server` するか、作り直す。中で入れただけでは drop-in はないが、パスワードのないユーザーなので、パスワードでは入れない）
 
 ### 変数で作るインスタンス
@@ -164,6 +169,56 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - **`no_log` は付けない**: 付けると `incus launch` のエラーが見えなくなる。代わりに、`loop_control.label` は名前だけにし、`config` に秘密の値を書かないよう README と example に明記する（失敗したときや `-v` を付けたときは、引数が出力に出る）
 - **`--` を挟む**: `incus launch` の引数は、位置引数（イメージ・名前）の前に `--` を置く。`image` が `-` で始まってもオプションとして読まれないようにするため
 - cloud-init で作られるユーザーが NOPASSWD の sudo を持つのは、既存の `vendor-data.yml.j2` の挙動で、`profiles` に default を含むとき（既定）は、変数で作ったインスタンスにも同じ設定が入る。これはインスタンスの中の `instance_user` の話で、ホストの `admin_user` の sudo の方針（「sudo をパスワード必須にする」）とは別
+
+### Mac からコンテナへの経路
+
+Tailscale につないだ Mac から、コンテナに SSH でも Web でも届くようにする。ラズパイを Tailscale のサブネットルーターにし、`incusbr0` の IPv4 のサブネットを tailnet に広告する。広告は変数 `tailscale_advertise_incus_subnet`（`group_vars/all.example.yml` では `true`、タスクでは `| default(false) | bool`）で明示して行う。変数が制御するのは Tailscale での広告だけで、ufw の転送ルールの入れ替え（LAN からコンテナへの転送を止める）は、変数に関係なく反映のたびに行う。LAN からコンテナに届かせていた使い方は、届かなくなる。
+
+**方式の比較と採用の理由**
+
+- ssh2incus: SSH だけで Web に届かず、要件を満たさない。ベータ版でもある。任意の機能として今のまま残す
+- サブネットルーター（採用）: 任意のポートに届く。手作業は管理画面での承認の 1 回だけ。コンテナの中の Docker の `-p` がそのまま届く。状態を読んで比べるので冪等にでき、check モードでも動く
+- proxy デバイス: インスタンスの devices を書き換えるので、`incus_instances` の「既存に触れない」に反する。サービスごとにポートを割り当てる必要もある
+- コンテナごとの Tailscale: コンテナごとにログインと鍵の期限の管理が要る。通信が ufw を通らない。新しい取得元も要る
+
+**ufw の転送の設計**
+
+- 戻りの通信: `/etc/ufw/before.rules`（`before6.rules`）の `ufw-before-forward` にある `--ctstate RELATED,ESTABLISHED -j ACCEPT` が、ユーザーのルールより先に効く。そのため、`ufw route allow out on incusbr0`（入口を限らない許可）がなくても、コンテナの外向きの通信の応答（masquerade の戻りを含む）は通る
+- 残すルール: `route allow in on incusbr0`（コンテナの外向き）、`allow in on incusbr0`（DHCP・DNS）
+- 足すルール: `route allow in on tailscale0 out on incusbr0`（IPv4・IPv6 の両方に入る）。`tailscale0` から `incusbr0` への転送を許可する（戻りは conntrack が通す）
+- 消すルール: `route allow out on incusbr0`。入口を限らないので、LAN（`eth0` など）からコンテナへの転送を許してしまっていた。消すと、LAN から `incusbr0` への転送は ufw の FORWARD の既定（DROP）で止まる
+- Incus の nftables（`table inet incus`）の forward の accept は、別のベースチェーンにある。ufw の FORWARD の drop を打ち消さないので、古いルールを消せば LAN からは届かなくなる
+- 古いルールを消す手順: 先に `ufw show added` を読み（`check_mode: false`、`changed_when: false`）、`ufw route allow out on incusbr0` と完全一致する行があるときだけ `delete` する。check モードでも、存在しないルールの delete が毎回 changed に見えない。新しいルールを足してから古いルールを消す順番にする
+- Incus のファイアウォールドライバ: Incus が xtables ドライバで動くと、FORWARD の先頭に `incusbr0` を通すルール（`-o incusbr0 -j ACCEPT` など）を入れるため、ufw のルールでは LAN からの転送を止められない。そのため `firewall` は、ufw を有効にしたあと、広告より前に、`incus info` の `firewall:` が `nftables` であることと、`iptables -S FORWARD`・`ip6tables -S FORWARD` に `-o incusbr0` を含み `-j ACCEPT` で終わる行がないことを確かめ、外れていれば中止する（fail-closed）。この確認は、変数に関係なく行う。反映のときに `incus info` が失敗したときも中止する（飛ばすのは check モードで Incus が未導入のときだけ）
+- 古いルールの消し残しの警告: 古いルールを消したあとに `ufw show added` をもう一度読み、`out on incusbr0` を含み `in on tailscale0` を含まない行が残っていれば、debug で警告する。check モードでは、消す予定の行（`ufw route allow out on incusbr0`）を除いて判定する。allow・limit のルールだけを対象にする。ユーザーが意図して足したルールの可能性があるので、中止はしない
+- コンテナの中の Docker: iptables のルールはコンテナのネットワーク名前空間の中だけに入り、ホストの ufw には影響しない（「ラズパイ本体に Docker を入れない」の問題は起きない）。`-p 8080:80` はコンテナの IP の 8080 番になり、サブネットのルートでそのまま届く
+
+**ts-forward の ACCEPT による限界**
+
+tailscaled（netfilter を既定のままにしたとき）は、`ts-forward` チェーンで `-i tailscale0` のパケットを FORWARD の先頭で ACCEPT する。そのため、`tailscale0` から入る通信は、ufw のルールでは絞れない。Tailscale の既定のポリシー（`"src": ["*"]` から `"dst": ["*:*"]`）のままだと、tailnet のすべての端末から、すべてのコンテナのすべてのポートに届く。上で足す ufw のルールは、tailscaled の netfilter を off にした場合の保険と、意図を明示するためのもの。ポートを絞るときは Tailscale の ACL を使う（README に例がある）。LAN から入る通信は `tailscale0` を通らないので、この ACCEPT に当たらず、ufw のルールで止まる。
+
+**ロックアウトとの関係**
+
+入力のルール（22・WebUI・ssh2incus、`ssh_allow_cidrs`）は変えない。ufw のルールの追加・削除と有効化は conntrack のエントリを消さない（ESTABLISHED は before.rules が通す）ので、作業中の SSH は切れない。`tailscale set` のあとも、tailnet への接続は保たれる。
+
+**広告のタスクを `firewall` の末尾に置く理由**
+
+`roles/firewall/tasks/tailscale_route.yml` を、ufw を有効にしたあとに `import_tasks` で読む。ufw が有効になってから広告するので、広告に失敗しても ufw が無効のまま残らない。`site.yml` の順番（`firewall` は最後）は変えない。
+
+**広告の実装方針**
+
+- サブネットは `incus network get incusbr0 ipv4.address`（`10.x.y.1/24` の形）から取り、Jinja の整数計算でネットワーク部（`10.x.y.0/24`）にする。ホスト部が残ると `tailscale set` がエラーになるため
+- 広告するのは、プレフィックス長が 16 以上 30 以下で、RFC1918（10.0.0.0/8・172.16.0.0/12・192.168.0.0/16）の中にあるサブネットだけにする。外れたときは、理由を debug で出して広告を飛ばす
+- 取れないとき（Incus が未導入の初回のドライランなど）と、Tailscale が未ログインのときは、debug で理由を出して広告を飛ばす。ログインの判定は、`tailscale` ロールの変数に頼らず、`firewall` の中で `tailscale status --json` を読み直して行う（同じ実行でログインした直後も広告できる）
+- `tailscale debug prefs` の出力にはログイン名などが含まれるため、読み取りのタスクには `no_log: true` を付け、失敗の判定は直後の assert で行う（メッセージには終了コードと手動の手順だけを出す）
+- **残る弱点**: Incus はデーモンの起動時にファイアウォールドライバを選ぶので、反映のときに nftables でも、再起動のあとに xtables に変わりうる。ドライバの確認は反映（とドライラン）のときだけで、再起動後の切り替わりは次の実行まで検知しない（README に確認方法を書いてある）
+- **残る弱点**: 広告したあとに Tailscale にログインし直すとき（鍵の期限切れなど）、`tailscale up --authkey` は既定でない設定（`--advertise-routes`）をすべて指定しないと止まる。`tailscale` ロールは変えないので、`TS_AUTHKEY` で流し直すと止まることがある。そのときは手で `sudo tailscale up --advertise-routes=<サブネット>` を実行してから再実行する（README に書いてある）
+- IPv4 だけを広告する。IPv6（`incusbr0` の ULA）は広告しない。ufw のルールは IPv6 にも入るので、あとで足すときは広告だけを増やせばよい
+- 変数が `false`・未定義のときは何もしない。広告の停止は手作業（README）
+- `tailscale debug prefs` はデバッグ用のサブコマンドで、出力の形が変わりうる。JSON でなければ `tailscale set` を実行せずに中止し、手動の `sudo tailscale set --advertise-routes=<サブネット>` を案内する
+- `net.ipv4.ip_forward` が 1 でなければ警告する（通常は Incus が 1 にする）
+
+**範囲外**: コンテナの名前で引く DNS（`<名前>.incus`）、コンテナの IP の固定（README で `incus config device override` を案内する）、`incusbr0` のサブネットと Mac 側の LAN の重なりの自動検出（README に注意と変え方を書く）。
 
 ### ラズパイ本体に Docker を入れない
 
@@ -182,13 +237,11 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - **`security.nesting=true` は container にだけ自動で付ける**: コンテナの中で Docker（runc）が名前空間・cgroup を作るために要る。`config` に `security.nesting` があれば重ねず、小文字の `"true"` 以外（`"True"` など）なら中止する。この中止は `docker: true` の container のときだけ。同じく `docker: true` のときは、`config` の `security.privileged` を「書かない」か小文字の `"false"` だけ許し、それ以外（`"true"`・`"1"`・`"yes"`・`"on"`・数値の `1`・`"True"` など）はすべて中止する（特権コンテナで nesting を付けて Docker を動かすと、隔離がほぼなくなるため）。確認するのは `config` だけで、`profiles` に付けたプロファイルの `security.privileged`・`raw.lxc` などは確認しない。`docker: true` には特権のプロファイルを付けない。VM は別のカーネルなので付けない（user-data だけ）。`security.syscalls.intercept.mknod`・`setxattr` は付けない。隔離をさらに弱めるうえ、hello-world と compose には要らない
 - **Docker 用のプロファイルは作らず、default も変えない**: プロファイルを変えると、それを使う既存のインスタンスにすぐ反映され、「既存に触れない」に反する
 - **ラズパイ本体の ufw は回避されない（設計上。実機では未確認）**: インスタンスの中の Docker の iptables は、インスタンスのネットワーク名前空間の中にとどまり、本体の ufw（nftables）のルールは書き換えない。本体に Docker を入れない理由（上）は、この点では当てはまらない
-- **ただし「Tailscale 経由でだけ入れる」はインスタンスの中のサービスには成り立たない**: Docker で公開したポート（`-p 8080:80` など）は、インスタンスの incusbr0 側の IP で待ち受けるので、ラズパイ本体とほかのインスタンスから届く。さらに、既存の ufw の転送のルール（incusbr0 への転送を送信元を絞らずに許可する `route allow out on incusbr0`）のため、Incus のサブネットへの経路を足した LAN の端末からも届く。ufw の転送ルールの見直し（incusbr0 への転送を LAN から許さないように絞ること）は #6 で扱う
+- **ただし「Tailscale 経由でだけ入れる」はインスタンスの中のサービスには成り立たない**: Docker で公開したポート（`-p 8080:80` など）は、インスタンスの incusbr0 側の IP で待ち受けるので、ラズパイ本体とほかのインスタンスから届く。さらに、サブネットルーターとして広告・承認していれば、tailnet の端末からも届く。ufw の転送は `tailscale0` からだけ許可していて、LAN からは届かない（#6。Docker で公開したポートを Mac などから届かせる方法も、サブネットルーター。「Mac からコンテナへの経路」）
 - **cloud-init の完了は待たない**: vendor-data も待っていない。Pi では数分かかり、待つと反映が長くなる。`degraded` などで誤って止めると、`firewall` まで進まず ufw が無効のまま残る。確認は README の手順で、ユーザーが行う
 - **`docker` グループ**: インスタンスの中では root 相当。default プロファイル（既定）の vendor-data で作ったユーザーは、もともと NOPASSWD の sudo を持つので、権限は増えない。default を含めないプロファイルで、sudo なしの同名ユーザーを作った場合は、`docker` グループでインスタンス内の root 相当になる
 - **Compose と Storage Driver は実機で確認済み**: Docker Compose 2.26.1 で `docker compose version` と `docker-compose version` の両方が通る（README は `docker compose` を案内）。dir プールの入れ子でも Storage Driver は overlay2 だった（`docker run --rm hello-world` も成功、`security.nesting` は true、`instance_user` は `docker` グループ）。環境によって vfs になれば、容量・書き込みが増える
 - **作成後の管理**: 作ったあとに Ansible でコンテナの中を管理し続けること（`docker: true` のコンテナを作ったあとも Docker が使える状態にそろえる、既存のコンテナにも効かせる）は、#19 で扱う。ただし、`security.nesting` などの設定の後付けと再起動はしない
-- Docker で公開したポートを外から届かせる方法は #6 で扱う
-
 ### エージェントによる実機の確認
 
 Claude Code（エージェント）に、ラズパイへの反映はさせず、ドライランと状態の読み取りだけをさせる。ドライラン（`--check --diff`）は sudo パスワードを要するので、パスワードの渡し方を絞ることで「反映できない」ことを守る。

@@ -141,11 +141,52 @@
     route: true
     interface_in: incusbr0
 
-- name: incusbr0 への転送を許可（戻りの通信）
+# 戻りの通信は before.rules の conntrack（RELATED,ESTABLISHED）が通すので、入口を限らない許可は要らない
+- name: tailscale0 から incusbr0 への転送を許可（tailnet の端末からコンテナへ）
+  community.general.ufw:
+    rule: allow
+    route: true
+    interface_in: tailscale0
+    interface_out: incusbr0
+
+- name: ufw の追加済みルールを読む
+  ansible.builtin.command: ufw show added
+  check_mode: false
+  changed_when: false
+  register: firewall_ufw_added
+
+- name: 入口を限らない incusbr0 への転送を消す（LAN から届かないように）
   community.general.ufw:
     rule: allow
     route: true
     interface_out: incusbr0
+    delete: true
+  when: "'ufw route allow out on incusbr0' in firewall_ufw_added.stdout_lines"
+
+# 消したあとの状態を読み直し、入口を限らない incusbr0 への転送が残っていれば警告する
+- name: 消したあとの ufw の追加済みルールを読み直す
+  ansible.builtin.command: ufw show added
+  check_mode: false
+  changed_when: false
+  register: firewall_ufw_added_after
+
+# check モードでは、消す予定の行は実際には残っているので除いて判定する
+- name: 入口を限らない incusbr0 への転送の消し残しを探す
+  ansible.builtin.set_fact:
+    firewall_ufw_leftover: >-
+      {{ (firewall_ufw_added_after.stdout_lines
+          | select('search', '^ufw route (allow|limit) ')
+          | select('search', 'out on incusbr0')
+          | reject('search', 'in on tailscale0')
+          | list)
+         | difference(['ufw route allow out on incusbr0'] if ansible_check_mode else []) }}
+
+- name: 入口を限らない incusbr0 への転送が残っているので警告
+  ansible.builtin.debug:
+    msg: >-
+      入口を限らない incusbr0 への転送のルールが残っています（LAN からコンテナに届くおそれがあります）。
+      意図したものでなければ ufw delete で消してください: {{ firewall_ufw_leftover | join(' / ') }}
+  when: firewall_ufw_leftover | length > 0
 
 - name: 既定で送信許可
   community.general.ufw:
@@ -157,3 +198,84 @@
     state: enabled
     direction: incoming
     policy: deny
+
+# Incus のファイアウォールドライバの確認（変数 tailscale_advertise_incus_subnet に関係なく行う）。
+# xtables だと Incus が FORWARD の先頭に incusbr0 を通すルールを入れ、ufw で LAN からの転送を止められない
+- name: Incus のファイアウォールドライバを読む
+  ansible.builtin.command: incus info
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: firewall_incus_info
+
+- name: Incus が未導入なのでドライバの確認を飛ばす
+  ansible.builtin.debug:
+    msg: >-
+      incus info が実行できないため（Incus を入れる前のドライランなど）、
+      ファイアウォールドライバの確認を飛ばします。Incus を入れたあとに流し直してください。
+  when:
+    - firewall_incus_info.rc != 0
+    - ansible_check_mode
+
+- name: Incus の状態を読めなければ中止（反映時）
+  ansible.builtin.assert:
+    that: firewall_incus_info.rc == 0
+    quiet: true
+    fail_msg: >-
+      incus info が実行できず（終了コード: {{ firewall_incus_info.rc }}）、Incus の状態を読めないため、
+      LAN からコンテナへの転送を遮断できているか確かめられません。
+      incus info が動くか確かめてから再実行してください。
+  when: not ansible_check_mode
+
+- name: Incus のファイアウォールドライバを取り出す
+  ansible.builtin.set_fact:
+    firewall_incus_driver: >-
+      {{ (firewall_incus_info.stdout | default('')
+          | regex_findall('(?m)^\s*firewall:\s*["\x27]?([A-Za-z0-9_]+)["\x27]?\s*$')
+          + [''])[0] }}
+  when: firewall_incus_info.rc == 0
+
+- name: Incus のファイアウォールドライバが nftables でなければ中止
+  ansible.builtin.assert:
+    that: firewall_incus_driver == 'nftables'
+    quiet: true
+    fail_msg: >-
+      Incus のファイアウォールドライバが nftables ではありません（取れた値: '{{ firewall_incus_driver }}'）。
+      xtables だと Incus が FORWARD の先頭に incusbr0 を通すルールを入れ、
+      ufw では LAN からコンテナへの転送を止められないため中止します。
+      ラズパイで incus info | grep firewall を実行して確かめてください。
+  when: firewall_incus_info.rc == 0
+
+- name: iptables の FORWARD を読む
+  ansible.builtin.command: iptables -S FORWARD
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: firewall_iptables_forward
+  when: firewall_incus_info.rc == 0
+
+- name: ip6tables の FORWARD を読む
+  ansible.builtin.command: ip6tables -S FORWARD
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  register: firewall_ip6tables_forward
+  when: firewall_incus_info.rc == 0
+
+- name: FORWARD に incusbr0 を無条件に通すルールがあれば中止
+  ansible.builtin.assert:
+    that:
+      - >-
+        (firewall_iptables_forward.stdout_lines | default([])
+         + firewall_ip6tables_forward.stdout_lines | default([]))
+        | select('search', '-o\s+incusbr0(\s.*)?\s-j\s+ACCEPT\s*$') | list | length == 0
+    quiet: true
+    fail_msg: >-
+      iptables・ip6tables の FORWARD に incusbr0 への -j ACCEPT のルールがあります。
+      ufw で LAN からコンテナへの転送を止められないため中止します
+      （ラズパイで iptables -S FORWARD と ip6tables -S FORWARD を確かめてください）。
+  when: firewall_incus_info.rc == 0
+
+# ufw を有効にしたあとに広告する（失敗しても ufw が無効のまま残らないように）
+- name: incusbr0 のサブネットを Tailscale で広告
+  ansible.builtin.import_tasks: tailscale_route.yml
