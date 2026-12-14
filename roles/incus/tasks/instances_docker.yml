@@ -1,0 +1,237 @@
+---
+# docker: true のインスタンスのうち、すでにある動いている Debian の cloud の container（nesting ありで特権でないもの）の中の Docker を毎回そろえる
+# ラズパイ上の root から incus exec で中を読み、足りないものだけを入れる（config・起動状態は変えない。docker: true を外しても消さない）
+# この回に作るインスタンスは cloud-init の apt と取り合うので、次の回から対象にする
+# 中の出力は信用しない。文字列の比較にだけ使い、テンプレートとして評価しない（スクリプトにも変数を埋め込まず、位置引数で渡す）
+- name: Docker をそろえる対象があるか確認
+  ansible.builtin.set_fact:
+    incus_docker_wanted: "{{ incus_instances | default([], true) | selectattr('docker', 'defined') | selectattr('docker') | list | length > 0 }}"
+
+- name: 動いている docker 対象のコンテナの Docker をそろえる
+  when: incus_docker_wanted
+  block:
+    # Incus 未導入の初回ドライランでは失敗するので、既存を空とみなす
+    - name: インスタンスの状態を取得（読むだけ）
+      ansible.builtin.command:
+        argv: [timeout, --kill-after=10, "60", incus, query, "/1.0/instances?recursion=1"]
+      register: incus_docker_list
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    - name: インスタンスの一覧を取得できなかったことを警告
+      ansible.builtin.debug:
+        msg: >-
+          警告: インスタンスの一覧を取得できなかったので、Docker の確認を飛ばします（rc={{ incus_docker_list.rc }}、
+          stderr の末尾: {{ (incus_docker_list.stderr | default('') | trim)[-300:] }}）
+      changed_when: false
+      when: incus_docker_list.rc != 0 and (not ansible_check_mode or incus_docker_list.rc != 127)
+
+    # 中の root が決められる state などは持たず、使うキーだけを抜き出す
+    - name: インスタンスの状態を整理
+      ansible.builtin.set_fact:
+        incus_docker_existing: >-
+          {%- set ns = namespace(l=[]) -%}
+          {%- if incus_docker_list.rc == 0 -%}
+          {%- for i in incus_docker_list.stdout | from_json -%}
+          {%- set c = i.expanded_config | default({}) -%}
+          {%- set cfg = {} -%}
+          {%- for k in ['security.nesting', 'security.privileged', 'image.os', 'image.variant'] -%}
+          {%- set _ = cfg.update({k: c[k] | default('') | string}) -%}
+          {%- endfor -%}
+          {%- set _ = ns.l.append({'name': i.name | default('') | string, 'type': i.type | default('') | string,
+          'status': i.status | default('') | string, 'config': cfg}) -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {{ ns.l }}
+
+    # 既存にないもの・この回に作るものは理由なしで対象から外す
+    - name: 対象と飛ばすものを振り分ける
+      ansible.builtin.set_fact:
+        incus_docker_sorted: >-
+          {%- set ns = namespace(targets=[], skipped=[]) -%}
+          {%- set created = incus_instances_to_create | default([]) | map(attribute='name') | list -%}
+          {%- for w in incus_instances | default([], true) | selectattr('docker', 'defined') | selectattr('docker') | list -%}
+          {%- set cur = incus_docker_existing | selectattr('name', 'equalto', w.name) | list -%}
+          {%- if w.name not in created and cur | length > 0 -%}
+          {%- set i = cur | first -%}
+          {%- set c = i.config -%}
+          {%- if i.type | default('') == 'virtual-machine' -%}
+          {%- set _ = ns.skipped.append({'name': w.name, 'reason': 'VM（コンテナだけが対象）の'}) -%}
+          {%- elif i.status | default('') != 'Running' -%}
+          {%- set _ = ns.skipped.append({'name': w.name, 'reason': '止まっているので確かめられない'}) -%}
+          {%- elif (c['image.variant'] | default('') | string | lower) != 'cloud' or (c['image.os'] | default('') | string | lower) != 'debian' -%}
+          {%- set _ = ns.skipped.append({'name': w.name, 'reason': 'Debian の cloud のイメージではない'}) -%}
+          {%- elif (c['security.nesting'] | default('') | string | lower) != 'true' -%}
+          {%- set _ = ns.skipped.append({'name': w.name, 'reason': 'security.nesting が true でない'}) -%}
+          {%- elif (c['security.privileged'] | default('') | string | lower) in ['true', '1', 'yes', 'on'] -%}
+          {%- set _ = ns.skipped.append({'name': w.name, 'reason': '特権コンテナ（security.privileged）である'}) -%}
+          {%- else -%}
+          {%- set _ = ns.targets.append(w.name) -%}
+          {%- endif -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ {'targets': ns.targets, 'skipped': ns.skipped} }}
+
+    - name: 振り分けの結果を取り出す
+      ansible.builtin.set_fact:
+        incus_docker_targets: "{{ incus_docker_sorted.targets }}"
+        incus_docker_skipped: "{{ incus_docker_sorted.skipped }}"
+
+    - name: Docker の確認を飛ばすインスタンスを警告
+      ansible.builtin.debug:
+        msg: "警告: {{ item.name }} は{{ item.reason }}ため、Docker の確認を飛ばします（設定・中身は変えません）"
+      loop: "{{ incus_docker_skipped }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+
+    # スクリプトに変数を埋め込まず、位置引数（$1 がユーザー名、以降がパッケージ名）で受け取る。1 行 1 項目で出す
+    - name: コンテナの中の Docker の状態を読む（読むだけ）
+      ansible.builtin.command:
+        argv: >-
+          {{ ['timeout', '--kill-after=10', '60', 'incus', 'exec', item, '--', 'sh', '-c', incus_docker_read_script, 'sh', instance_user]
+          + incus_docker_packages }}
+      vars:
+        incus_docker_read_script: |
+          u="$1"; shift
+          for p in "$@"; do
+            printf 'pkg %s %s\n' "$p" "$(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null || true)"
+          done
+          printf 'enabled %s\n' "$(systemctl is-enabled docker.service 2>/dev/null || true)"
+          printf 'active %s\n' "$(systemctl is-active docker.service 2>/dev/null || true)"
+          if id -u "$u" >/dev/null 2>&1; then
+            echo 'user yes'
+            printf 'groups %s\n' "$(id -nG "$u")"
+          else
+            echo 'user no'
+          fi
+          printf 'cloudinit %s\n' "$(cloud-init status 2>/dev/null | sed -n 's/^status: //p')"
+      loop: "{{ incus_docker_targets }}"
+      register: incus_docker_state
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    # 出力は等しいかどうかの比較にだけ使い、plan には名前（自分の変数）と真偽値・パッケージ名（自分の変数）だけを入れる
+    - name: そろえる内容を決める
+      ansible.builtin.set_fact:
+        incus_docker_planned: >-
+          {%- set ns = namespace(plan=[], skipped=[], masked=[]) -%}
+          {%- for r in incus_docker_state.results -%}
+          {%- set t = r.stdout_lines | default([]) | map('trim') | list -%}
+          {%- set ci = (t | select('match', '^cloudinit') | list | first | default('')) | regex_replace('^cloudinit\s*', '') -%}
+          {%- if r.rc | default(1) != 0 or t | length == 0 -%}
+          {%- set _ = ns.skipped.append({'name': r.item, 'reason': '中の状態を読めなかった'}) -%}
+          {%- elif ci in ['', 'running', 'not started'] -%}
+          {%- set _ = ns.skipped.append({'name': r.item, 'reason': 'cloud-init が終わっていない（または状態を読めない）'}) -%}
+          {%- else -%}
+          {%- set m = [] -%}
+          {%- for p in incus_docker_packages -%}
+          {%- if t | select('match', '^pkg ' ~ (p | regex_escape) ~ ' [a-z]i') | list | length == 0 -%}{%- set _ = m.append(p) -%}{%- endif -%}
+          {%- endfor -%}
+          {%- set mk = 'enabled masked' in t or 'enabled masked-runtime' in t -%}
+          {%- if mk -%}{%- set _ = ns.masked.append(r.item) -%}{%- endif -%}
+          {%- set svc = not mk and ('enabled enabled' not in t or 'active active' not in t) -%}
+          {%- set groups_line = t | select('match', '^groups ') | list | first | default('groups') -%}
+          {%- set grp = 'user yes' in t and 'docker' not in groups_line.split()[1:] -%}
+          {%- if m | length > 0 or svc or grp -%}
+          {%- set _ = ns.plan.append({'name': r.item, 'pkgs_missing': m, 'service': svc, 'group': grp}) -%}
+          {%- endif -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ {'plan': ns.plan, 'skipped': ns.skipped, 'masked': ns.masked} }}
+
+    - name: そろえる内容を取り出す
+      ansible.builtin.set_fact:
+        incus_docker_plan: "{{ incus_docker_planned.plan }}"
+        incus_docker_unreadable: "{{ incus_docker_planned.skipped }}"
+        incus_docker_masked: "{{ incus_docker_planned.masked }}"
+
+    - name: 中の確認を飛ばすインスタンスを警告
+      ansible.builtin.debug:
+        msg: "警告: {{ item.name }} は{{ item.reason }}ため、Docker の確認を飛ばします（設定・中身は変えません）"
+      loop: "{{ incus_docker_unreadable }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+
+    - name: docker.service が mask されているインスタンスを警告
+      ansible.builtin.debug:
+        msg: "警告: {{ item }} は docker.service が mask されているので、有効化・起動はしません"
+      loop: "{{ incus_docker_masked }}"
+      changed_when: false
+
+    # check モードでは反映が skipping になるため、予定を changed として見せる
+    - name: Docker をそろえる予定（check モード）
+      ansible.builtin.debug:
+        msg: >-
+          {{ item.name }}: {{ [
+          ((item.pkgs_missing | join('・')) ~ ' を入れます') if item.pkgs_missing | length > 0 else '',
+          'docker を有効化・起動します' if item.service else '',
+          (instance_user ~ ' を docker グループに入れます') if item.group else ''
+          ] | select | join('／') }}
+      loop: "{{ incus_docker_plan }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: true
+      when: ansible_check_mode
+
+    # 足りないものだけを実行する。失敗しても止めず（firewall まで進めるため）、あとでまとめて警告する
+    - name: コンテナの中の Docker をそろえる
+      ansible.builtin.command:
+        argv: >-
+          {{ ['timeout', '--kill-after=10', '900', 'incus', 'exec', '--env', 'DEBIAN_FRONTEND=noninteractive',
+          item.name, '--', 'sh', '-c', incus_docker_apply_script, 'sh', instance_user]
+          + incus_docker_packages }}
+      vars:
+        incus_docker_apply_script: |
+          set -eu
+          u="$1"; shift
+          missing=0
+          for p in "$@"; do
+            s="$(dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null || true)"
+            case "$s" in
+              ?i*) ;;
+              *) missing=1 ;;
+            esac
+          done
+          if [ "$missing" = 1 ]; then
+            apt-get -o DPkg::Lock::Timeout=300 -q update
+            apt-get -o DPkg::Lock::Timeout=300 -q install -y "$@"
+          fi
+          e="$(systemctl is-enabled docker.service 2>/dev/null || true)"
+          a="$(systemctl is-active docker.service 2>/dev/null || true)"
+          case "$e" in
+            masked|masked-runtime) ;;
+            *)
+              if [ "$e" != enabled ] || [ "$a" != active ]; then
+                systemctl enable --now docker.service
+              fi
+              ;;
+          esac
+          if id -u "$u" >/dev/null 2>&1; then
+            case " $(id -nG "$u") " in
+              *" docker "*) ;;
+              *) usermod -aG docker "$u" ;;
+            esac
+          fi
+      loop: "{{ incus_docker_plan }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: incus_docker_apply
+      changed_when: true
+      ignore_errors: true
+      when: not ansible_check_mode
+
+    - name: Docker をそろえられなかったインスタンスを警告
+      ansible.builtin.debug:
+        msg: >-
+          警告: {{ item.item.name }} で Docker をそろえられませんでした（rc={{ item.rc | default('?') }}、
+          stderr の末尾: {{ (item.stderr | default('') | trim)[-300:] }}）。次の回でやり直します。
+          dpkg の途中で止まったときは、中で `dpkg --configure -a` を実行してください
+      loop: "{{ incus_docker_apply.results | default([]) | selectattr('failed', 'defined') | selectattr('failed') | list }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      changed_when: false
+      when: not ansible_check_mode

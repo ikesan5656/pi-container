@@ -46,7 +46,7 @@ incus_storage_driver: dir
 #              名前が /cloud で終わるイメージ（既定の images:debian/13/cloud など。Debian の docker.io・docker-compose を入れるので Debian 13 前提）だけで使える。
 #              container には security.nesting=true を自動で付ける（config で変えるなら "true"（小文字）だけ。security.privileged は書かないか小文字の "false" だけ。それ以外は中止）。
 #              確認するのは config だけで、profiles に付けたプロファイルの security.privileged などは確認しない。docker: true には特権のプロファイルを付けない。
-#              新規作成時だけ効き、既存のインスタンスには入らない。config の cloud-init.user-data とは同時に書けない
+#              毎回そろえる（動いている Debian の cloud の container で、nesting ありで特権でないものだけ。外しても消さない。この回に作ったものは次の回から）。config の cloud-init.user-data とは同時に書けない
 #   config:    その他の設定の辞書。値は文字列か数値（空にしない）で、真偽値は "true" のように引用符で囲む
 # 注意: config に秘密の値（environment.*・cloud-init.user-data など）を書かない（失敗したときや -v を付けたときは、引数（config を含む）が出力に出る）
 #       security.privileged・raw.lxc・raw.apparmor・security.nesting などは隔離を弱めるので慎重に

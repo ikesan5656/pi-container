@@ -63,7 +63,7 @@ scripts/pi-check.sh                  # ドライラン（--check --diff 固定�
 scripts/pi-status.sh ufw             # 状態の読み取り（サブコマンドは scripts/pi-status.sh の usage を参照）
 ```
 
-引数は固定で、不正な引数は usage を出して終了コード 2 で止まります。`scripts/pi-status.sh services` は各ユニットの状態を表示し、止まっているユニットがあっても失敗にはなりません。出力は `Id=`・`LoadState=`・`ActiveState=`・`SubState=` のブロックがユニットごとに出ます。入っていないユニットは `LoadState=not-found` と出るので、「止まっている」と「ない」を区別できます（ssh2incus を使わない構成では `not-found` になります）。キーチェーンから取り出せないときは、`scripts/keychain-become-pass.sh` の日本語のエラーメッセージ（登録コマンド）が Ansible のエラー文に含まれます。
+引数は固定で、不正な引数は usage を出して終了コード 2 で止まります。`scripts/pi-status.sh services` は各ユニットの状態を表示し、止まっているユニットがあっても失敗にはなりません。出力は `Id=`・`LoadState=`・`ActiveState=`・`SubState=` のブロックがユニットごとに出ます。入っていないユニットは `LoadState=not-found` と出るので、「止まっている」と「ない」を区別できます（ssh2incus を使わない構成では `not-found` になります）。`scripts/pi-status.sh incus-docker` は、`docker: true` のインスタンスの中の Docker の状態を表示します。インスタンスごとに `== <名前> type= status= nesting= privileged= os= variant=` の行が出て、動いているコンテナだけ、2 文字下げで `pkg <名前> <状態>`・`enabled`・`active`・`dockergroup <メンバー>`・`cloudinit <状態>` が続きます（中が読めなければ `  read: 失敗…`）。中の出力は、インスタンスの中の root が偽れるので、自己申告として見てください。キーチェーンから取り出せないときは、`scripts/keychain-become-pass.sh` の日本語のエラーメッセージ（登録コマンド）が Ansible のエラー文に含まれます。
 
 ## 反映後に手作業でやること
 
@@ -127,11 +127,11 @@ incus_instances:
 | `memory`    | 任意 | `limits.memory`。文字列か数値（真偽値は不可）。引用符なしの数値はバイト数として扱われるので、`"1GiB"` のように単位付きの文字列で書く |
 | `autostart` | 任意 | 真偽値。既定 `true`（`boot.autostart`）。省いて `config` に `boot.autostart` があればそれを使う |
 | `profiles`  | 任意 | 空でない文字列の一覧。既定 `[default]`。指定すると default は自動では付かない。default の設定（ルートディスク・ネットワーク・cloud-init）が要るなら default も並べる |
-| `docker`    | 任意 | 真偽値。既定 `false`。`true` なら、新しく作るときだけ中に Docker と Compose（`docker-compose` パッケージ）を入れる（下の「コンテナの中で Docker を動かす」） |
+| `docker`    | 任意 | 真偽値。既定 `false`。`true` なら、中に Docker と Compose（`docker-compose` パッケージ）を入れる。作るときに入れ、既存のコンテナにも毎回そろえる（下の「コンテナの中で Docker を動かす」） |
 | `config`    | 任意 | Incus の config キーと値の辞書。値は文字列か数値（空（null）は不可）。`cloud-init.vendor-data`・`user.user-data`・`user.vendor-data` は書けない（下の「cloud-init」）        |
 
 - **書き間違いは作る前に中止します**：知らない項目、名前の規則違反、名前の重複、VM と `incus-base` の組み合わせ、`docker` の型違反（真偽値でない）、`docker: true` と `config` の `cloud-init.user-data` の併用、`docker: true` で `config` の `security.privileged` が「書かない」か小文字の `"false"` 以外であること、`docker: true` の container で `security.nesting` が小文字の `"true"` でないこと、`docker: true` で `image` の名前が `/cloud` で終わらないことなどは、Incus のパッケージを入れる前に止まります。`config` の値に引用符なしの `true`・`false` は書けません（`"true"` と書く）。`cpu`・`memory`・`autostart` を書いたときは、`config` に同じキー（`limits.cpu`・`limits.memory`・`boot.autostart`）を重ねて書けません
-- **既存には反映しません**：すでにあるインスタンスは作り直さず、設定も変えず、止まっていても起動しません。一覧から消しても削除しません。変えたい・消したいときは `incus` コマンドか WebUI で行います。
+- **既存には反映しません**：すでにあるインスタンスは作り直さず、設定も変えず、止まっていても起動しません。一覧から消しても削除しません。変えたい・消したいときは `incus` コマンドか WebUI で行います。例外として、`docker: true` の既存のコンテナは、設定を変えずに中の Docker だけをそろえます（下の「コンテナの中で Docker を動かす」）。
   - `instance_user`・`instance_ssh_keys`・`timezone`・`locale` を変えて反映すると、default プロファイルの cloud-init の設定（vendor-data）が書き換わります。プロファイルの設定として効くのは、そのあとに新しく作るインスタンス（`incus copy` で作ったものも含みます。ただし中身は元のインスタンスのものを引き継ぎます）にだけです
   - すでにあるインスタンスは、再起動しても cloud-init に初回扱いされません（インスタンスの再起動で確かめました）。ユーザー・鍵・sudo・タイムゾーン・SSH のホスト鍵は変わりません
   - SSH サーバー（`openssh-server`）も、すでにあるインスタンスには入りません。入れたいときは、中で `sudo apt install openssh-server` するか、作り直してください（中で入れただけでは drop-in は置かれませんが、パスワードのないユーザーなので、パスワードでは入れません）
@@ -172,12 +172,17 @@ incus_instances:
     memory: "2GiB"
 ```
 
-- **新規作成時だけ効きます**：すでにあるインスタンスには入れません（上の「既存には反映しません」と同じ）。入れたいときは、中で手で入れるか、消して作り直してください。作ったあとに Ansible で中を管理し続けること（`docker: true` のコンテナを作ったあとも Docker が使える状態にそろえる、既存のコンテナにも効かせる）は #19 で扱います。ただし、`security.nesting` などの設定の後付けと再起動はしません
+- **作ったあとも、毎回そろえます**：作るときは cloud-init の user-data で入れ、そのあとの実行では、`docker: true` の既存のコンテナの中を `incus exec` で調べ、足りないもの（パッケージ・`docker.service` の有効化と起動・`instance_user` の `docker` グループ）だけを入れ直します。そろっていれば、2 回目は changed が 0 です。あとから `docker: true` を足した既存のコンテナにも効きます。ドライラン（`--check --diff`）では、足りないものがあれば changed で予定が出ます
+- **次のものは、警告して飛ばします**（中身も設定も変えず、起動もしません）：VM、動いていない（Running 以外）、`image` が Debian の `/cloud` でない、`security.nesting` が `true` でない、`security.privileged` が true 相当、中の状態が読めない（タイムアウトを含む）・インスタンスの一覧を取得できない・cloud-init が実行中か未開始のもの。`security.nesting` などの設定の後付けと再起動はしません。直してから、もう一度流してください
+- **この回に作ったものは、次の回からです**：作った直後は cloud-init が apt を実行中で、取り合うため、そろえません。cloud-init が終わったあとに、もう一度流してください
+- **失敗しても全体は止まりません**：インスタンスごとの失敗は警告にして続け（`firewall` まで進めるため）、最後にまとめて警告します。適用が 15 分でタイムアウトしたときも、失敗の警告になります。もう一度流すと、やり直します
+- **適用が dpkg の途中で止まったとき**は、コンテナの中で `dpkg --configure -a` を実行してください（自動では直しません）
+- **`docker: true` を外しても Docker は消えません**。`docker.service` を mask している（止めたままにしている）コンテナは、勝手に unmask せず、「mask されているので有効化・起動はしません」と警告するだけです（パッケージと `docker` グループはそろえます）。使わないときは、中で手で消してください
 - **Debian 13 の `/cloud` イメージが前提です**（既定のイメージ）。`image` は名前が `/cloud` で終わるものだけ許し、それ以外は中止します。検査するのは名前が `/cloud` で終わるかだけで、Debian 13 以外の `/cloud` イメージ（パッケージ名が違う Ubuntu など）は検査されず、Docker が入らないことがあります
 - **container には `security.nesting=true` が自動で付きます**。`config` に `security.nesting` を書くときは小文字の `"true"` だけ許され（`"True"` などは中止）、重ねて付けません。`config` の `security.privileged` は、書かないか小文字の `"false"` だけ許し、それ以外（`"true"`・`"1"`・`"yes"`・`"on"`・数値の `1`・`"True"` など）はすべて中止します（特権コンテナで nesting を付けて Docker を動かすと、隔離がほぼなくなるため）。VM には付けません。mknod・setxattr の intercept は付けません
 - **プロファイルは確認しません**：確認するのは `config` だけで、`profiles` に付けたプロファイルの `security.privileged`・`raw.lxc` などは確認しません。`docker: true` には特権のプロファイルを付けないでください
 - **`config` の `cloud-init.user-data` とは同時に書けません**（中止します）。ほかの設定を足したいときは、`docker: true` を使わず、自分で user-data を書いてください
-- **cloud-init の完了は待ちません**：作成直後はまだ入れている途中です。Raspberry Pi では数分かかります。確認は次の順で行います
+- **cloud-init の完了は待ちません**：作成直後はまだ入れている途中です。Raspberry Pi では数分かかります。確認は次の順で行います（パッケージ・`docker.service`・`docker` グループ・cloud-init の状態は `scripts/pi-status.sh incus-docker` で見られます。compose・hello-world・Storage Driver は見られないので、下のコマンドで確かめてください）
 
 ```bash
 incus exec <name> -- cloud-init status --wait

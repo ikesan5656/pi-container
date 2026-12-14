@@ -18,6 +18,13 @@
     fail_msg: locale は ja_JP.UTF-8 のような 言語_地域.UTF-8 か C.UTF-8 にしてください。
     quiet: true
 
+# Docker 用のパッケージ一覧は、作成時の user-data（docker-user-data.yml.j2）と作成後の管理（instances_docker.yml）の共通の定義。ユーザーが変えるものではない
+- name: Docker 用のパッケージ一覧を決める
+  ansible.builtin.set_fact:
+    incus_docker_packages:
+      - docker.io
+      - docker-compose
+
 # timezone は /usr/share/zoneinfo の相対パスの形に限る（vendor-data にそのまま出す値になるため）
 - name: timezone の値を確認
   ansible.builtin.assert:
@@ -263,3 +270,7 @@
 # 変数に書いたインスタンスのうち、まだないものだけを作る（cloud-init の設定より後）
 - name: 変数に書いたインスタンスを作成
   ansible.builtin.import_tasks: instances.yml
+
+# docker: true のインスタンスのうち、すでにある動いているコンテナの中の Docker をそろえる（作成より後）
+- name: 作成後の Docker をそろえる
+  ansible.builtin.import_tasks: instances_docker.yml
