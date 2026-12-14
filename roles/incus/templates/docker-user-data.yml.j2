@@ -10,8 +10,9 @@
    引数に入るだけで、ホストのファイルとして残らないため）。 #}
 package_update: true
 packages:
-  - docker.io
-  - docker-compose
+{% for pkg in incus_docker_packages %}
+  - {{ pkg }}
+{% endfor %}
 {% if 'default' in (item.profiles | default(['default'])) %}
   - openssh-server
 {% endif %}

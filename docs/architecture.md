@@ -83,10 +83,13 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - インスタンスの一覧を取る `incus list` は、Incus が未導入の初回ドライランでは失敗するので、既存を空とみなして全件を「作る予定」にする。check モードでは `command` が skipping になるため、作る予定は check モードだけ動く `debug`（`changed_when: true`）で changed として出す
 - 広告のログイン状態は、`firewall` の中で `tailscale status --json`（`check_mode: false`）を読み直して決める（この実行で `tailscale up` したあとでも広告できる）。check モードで、この実行でログインする予定のときは、未ログインとして debug を出して飛ばす
 - 広告の要否は `tailscale debug prefs`（`check_mode: false`）で読んだ `AdvertiseRoutes` で決める。広告する予定は、check モードだけ動く `debug`（`changed_when: true`）で changed として出す。古い ufw のルールを消す要否は、`ufw show added`（`check_mode: false`）で決める（存在しないルールの delete が、毎回 changed に見えるのを防ぐ）
+- `docker: true` の既存のインスタンスの中の状態（パッケージ・`docker.service`・`docker` グループ・cloud-init）は、`incus exec` で読んで（`check_mode: false`）足りない予定を判断し、予定は check モードだけ動く `debug`（`changed_when: true`）で changed として出す
 
 ### 冪等性
 
 `command` モジュールは毎回「変更あり」になるので、先に状態を読んで実行の要否を決める。
+
+- `docker: true` の既存のインスタンスは、中の状態（パッケージ・`docker.service`・`docker` グループ）を `incus exec` で読み、足りないものだけを apt・systemctl・usermod で直す。そろっていれば 2 回目は changed が 0
 
 - `incus storage show default` が成功すれば初期化済みとみなし、`incus admin init --preseed` を飛ばす
 - default プロファイルの今の `cloud-init.vendor-data` と `vendor-data.yml.j2` の描画結果を比べ、違うときだけ設定する
@@ -163,7 +166,7 @@ ufw を有効にすると、許可していない受信はすべて止まる。T
 - **モジュールを使わない**: `community.general` に Incus のインスタンスを作るモジュールはない（`incus` 接続プラグインだけ）。`lxd_container` は、`state: started` で止まった既存を起動し、`config` の差を既存にも反映するので、「既存に触れない」に反する。イメージの指定も server・protocol・alias に分ける必要がある。そのため `incus launch` を `command` で呼び、新しいコレクションは足さない
 - **`incus` ロールに入れ、順番を変えない**: Incus・default プロファイル・cloud-init の設定が済んだ後でないと作れない。新しいロールにしても `site.yml` の順番に依存が増えるだけなので、ロールの末尾に `import_tasks` で置く。作成は `firewall` より前に行うが、SSH・ufw・Tailscale の設定は変えないのでロックアウトには関係しない。ufw の送信の既定は allow で、初回は ufw が無効、有効化後も `incusbr0` の許可が先に入るため、イメージの取得・DHCP には影響しない
 - **入力の検証をロールの先頭に置く**: 書き間違い（知らない項目、名前の規則違反、引用符なしの真偽値、`config` と専用の項目の重なりなど）は、Zabbly の鍵の取得やパッケージの導入より前に assert で止める。作る途中で止まって、中途半端に作られたまま `firewall` に進めなくなるのを避けるため。assert は check モードでも実行される。`incus_instances` は既存の `all.yml` にないことがあるので、`default([], true)` で読む
-- **既存に反映しない**: 作り直す・設定を変える・起動する・一覧から消して削除する、のどれもしない。データを失う操作をプレイブックの再実行で起こさないため。変えたいときは `incus` コマンドか WebUI で行う。default プロファイルの vendor-data の変更も既存には効かない（詳しくは「ロケール」の「既存のインスタンスへの影響」）
+- **既存に反映しない**: 作り直す・設定を変える・起動する・一覧から消して削除する、のどれもしない。データを失う操作をプレイブックの再実行で起こさないため。変えたいときは `incus` コマンドか WebUI で行う。例外として、`docker: true` の既存のコンテナは、config を変えずに中身（Docker）だけそろえる（「作成後の Docker の管理（#19）」）。default プロファイルの vendor-data の変更も既存には効かない（詳しくは「ロケール」の「既存のインスタンスへの影響」）
 - **重なりを中止する**: `cpu`・`memory`・`autostart` と、`config` の `limits.cpu`・`limits.memory`・`boot.autostart` の両方があると、どちらが効くかがわかりにくい。専用の項目を明示していて `config` にも同じキーがあれば中止する（`autostart` を省いたときは `config` の `boot.autostart` を使い、既定の true を足さない）
 - **真偽値を受け付けない**: YAML の `true` は文字列化されると `"True"` になり、Incus が受け付けない。`config` の値の引用符なしの真偽値は中止し、`"true"` と書くよう案内する（`autostart` は専用の項目の中で `true`・`false` に変換する）
 - **`no_log` は付けない**: 付けると `incus launch` のエラーが見えなくなる。代わりに、`loop_control.label` は名前だけにし、`config` に秘密の値を書かないよう README と example に明記する（失敗したときや `-v` を付けたときは、引数が出力に出る）
@@ -241,7 +244,33 @@ tailscaled（netfilter を既定のままにしたとき）は、`ts-forward` �
 - **cloud-init の完了は待たない**: vendor-data も待っていない。Pi では数分かかり、待つと反映が長くなる。`degraded` などで誤って止めると、`firewall` まで進まず ufw が無効のまま残る。確認は README の手順で、ユーザーが行う
 - **`docker` グループ**: インスタンスの中では root 相当。default プロファイル（既定）の vendor-data で作ったユーザーは、もともと NOPASSWD の sudo を持つので、権限は増えない。default を含めないプロファイルで、sudo なしの同名ユーザーを作った場合は、`docker` グループでインスタンス内の root 相当になる
 - **Compose と Storage Driver は実機で確認済み**: Docker Compose 2.26.1 で `docker compose version` と `docker-compose version` の両方が通る（README は `docker compose` を案内）。dir プールの入れ子でも Storage Driver は overlay2 だった（`docker run --rm hello-world` も成功、`security.nesting` は true、`instance_user` は `docker` グループ）。環境によって vfs になれば、容量・書き込みが増える
-- **作成後の管理**: 作ったあとに Ansible でコンテナの中を管理し続けること（`docker: true` のコンテナを作ったあとも Docker が使える状態にそろえる、既存のコンテナにも効かせる）は、#19 で扱う。ただし、`security.nesting` などの設定の後付けと再起動はしない
+- **作成後の管理**: 作ったあとの Docker は、次の「作成後の Docker の管理（#19）」でそろえる。`security.nesting` などの config の後付けと、再起動はしない
+
+### 作成後の Docker の管理（#19）
+
+`docker: true` のインスタンスを、作ったあとも毎回、中の Docker が使える状態にそろえる（`roles/incus/tasks/instances_docker.yml`）。作成時の user-data は初回の cloud-init でしか効かないので、あとから `docker: true` を足した既存のインスタンスや、作成時に失敗したものを直せるようにするため。
+
+- **つなぎ方は、ラズパイ上の root で `incus exec <名前> -- ...`**（`command` の argv。シェルを通さない）。ほかの案は次の理由で採らない
+  - `community.general.incus` 接続: 母艦PCに incus CLI とクライアント証明書が要り、インスタンスごとの接続変数も要る
+  - ssh2incus: `ssh2incus_deb_url` が空だと使えず、接続変数が要る
+  - SSH（ProxyJump）: 接続変数・鍵が要り、インスタンスの中の NOPASSWD の sudo に依存し、経路は #6 のサブネットルーターに依存する
+  - 接続変数を増やさず、ホストへの接続（すでにある become）だけで済むのは `incus exec` だけ。「秘密の値・接続変数をファイルに書かない」方針にも合う
+- **置き場所は `incus` ロールの続き**: `instances.yml` の後ろで `instances_docker.yml` を取り込む。`site.yml` の順番は変えない。パッケージ一覧は `roles/incus/tasks/main.yml` の先頭付近（入力の assert のあと）の `set_fact`（`incus_docker_packages`）に置く。ユーザーが変えない定数なので `group_vars/all.example.yml` には置かず、user-data のテンプレートと作成後の管理で共通に使う
+- **対象は、`incus_instances` の `docker: true` で、すでにあり、この回に作ったものではないもの**: 次のときは警告して飛ばす（中身も config も変えず、起動もしない）
+  - VM（Issue の範囲がコンテナだけ。agent の起動待ちや失敗の扱いが増える。今の構成では実機で確かめられない）
+  - Running 以外（止まっているものを起動しない。check モードでも変更予定とはしない）
+  - `image.variant` が `cloud` でない、または `image.os` が `debian` でない（apt が前提）
+  - `security.nesting` が `true` でない（後付けしない。再起動が要るため）
+  - `security.privileged` が true 相当（隔離がほぼなくなるので、Docker を足さない）
+  - 中の状態の読み取りに失敗した、または cloud-init が `running`・`not started`（apt の取り合いを避ける）
+- **この回に作ったものは次の回から**: 作ったばかりのインスタンスは、cloud-init が user-data で apt を実行中で、同じ dpkg のロックを取り合う。待たずに、次の回に任せる
+- **インスタンスの一覧は `incus query '/1.0/instances?recursion=1'` で取る**: `incus list --format json` ではなく、使うキーだけを取り出して持つ（インスタンスの中の root が決められる `state` を判断に使わないため）。通常モードで一覧の取得に失敗したら、警告する（fail にはしない）
+- **動き**: 中の状態を読み（`check_mode: false`、`changed_when: false`）、足りないものだけを実行する。パッケージが足りなければ `apt-get update` → `install`（`-o DPkg::Lock::Timeout=300`）、`docker.service` が有効・起動でなければ `systemctl enable --now docker`、`instance_user` が `docker` グループになければ `usermod -aG docker`。パッケージが入っているかは、`dpkg` の状態の 2 文字目が `i` かで見る（hold した `hi` も入っている扱い）。そろっていれば何もしないので、2 回目は changed が 0 になる
+- **タイムアウト**: 一覧・読み取りは 60 秒、適用は 900 秒（`timeout --kill-after=10`）。タイムアウトしても中の処理が止まらないことがあり、次の回の cloud-init／dpkg のロック待ちで吸収する。読み取りがタイムアウトしたら「読めなかった」として警告して飛ばし、適用がタイムアウトしたら失敗の警告のまとめに入る。一覧の取得に失敗したら、警告して全体を飛ばす（check モードでも、Incus 未導入の初回を除いて警告する）
+- **check モード**: 読み取りは実行し、足りない予定は、check モードだけ動く `debug`（`changed_when: true`）で changed として見せる（`command` は skipping になるため）。飛ばす対象は変更予定にしない
+- **失敗しても止めない**: インスタンスごとの失敗は `ignore_errors` と `register` で警告にして続け、最後にまとめて警告する。コンテナの中の一時的な失敗（ネットワークなど）で、`firewall` まで進まず ufw が有効にならないのを避けるため（SSH・ufw・Tailscale の守りは、このタスクの前後で変わらない）。失敗したものは、次の回にやり直す
+- **`docker: true` を外しても消さない**: 一覧から外したり `docker` を false にしても、Docker のアンインストールはしない（データを失う操作をしない方針）。`docker.service` が mask（`masked`・`masked-runtime`）されているコンテナは、勝手に unmask せず、有効化・起動はしないで「mask されているので有効化・起動はしません」と警告するだけにする（パッケージ・グループの段はそろえる。管理者が意図して止めた可能性があるため）。2 回目の changed が 0 になる点は変わらない
+
 ### エージェントによる実機の確認
 
 Claude Code（エージェント）に、ラズパイへの反映はさせず、ドライランと状態の読み取りだけをさせる。ドライラン（`--check --diff`）は sudo パスワードを要するので、パスワードの渡し方を絞ることで「反映できない」ことを守る。
@@ -256,6 +285,13 @@ Claude Code（エージェント）に、ラズパイへの反映はさせず、
 - **`lookup('pipe')` を採らない理由**: `group_vars` や playbook に `lookup('pipe', 'security ...')` を書くと、どの `ansible-playbook` の実行でもキーチェーンを読むので、取り出し口がラッパーに閉じない。`group_vars` は全実行で評価されるので、`--syntax-check` などでも読まれうる
 - **環境の掃除**: 共通処理（`scripts/lib/pi-common.sh`）は、`ANSIBLE_*` のすべて・`BASH_ENV`・`ENV`・`PYTHONPATH`・`CDPATH`・`GIT_DIR`・`GIT_COMMON_DIR`・`GIT_WORK_TREE` を unset し、`PATH` を `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin` に固定する。この掃除と PATH の固定は、inventory の解決（`git`・`cd`）より前に行う。`BASH_ENV`・`ENV` の unset は、ラッパー自身の起動時にはすでに効いているので、子プロセス（ansible 以降）への持ち越しを防ぐためのもの。呼び出し元の `ANSIBLE_*` は無視される。`SHELLOPTS` は bash が読み取り専用で取り込むので unset できない。そのため、パスワード用スクリプトは `#!/bin/bash -p` と `set +x` で守る（xtrace でパスワードが漏れないようにする）
 - **`pi-status.sh services` の出力**: `systemctl show --property=Id,LoadState,ActiveState,SubState` で、ユニットごとに `Id=`・`LoadState=`・`ActiveState=`・`SubState=` のブロックが出る。入っていないユニットは `LoadState=not-found` と出るので、「止まっている」と「ない」を区別できる（ssh2incus を使わない構成では `not-found` になる）
+- **`pi-status.sh incus-docker` の仕組みと出力**: 全インスタンスを列挙し、動いているコンテナ（VM と特権コンテナを除く）の中で、固定の読み取りを root で実行する（`docker: true` かどうかは見ない。特権コンテナは `==` の行と skip の行だけ出す）。設定を読めないコンテナは「skip: <名前> の設定を読めないので中は読みません」として飛ばす。中のコマンドは複数あり、`ansible.builtin.command` で 1 つずつ渡すと固定にしづらいので、`scripts/lib/pi-status-incus-docker.sh` を `ansible.builtin.script` で送り、ラズパイの root で実行する（スクリプトの中身が固定なので、サブコマンドを増やしても任意のコマンドは渡せない）。引数は渡さず、インスタンス名は `incus` から取る。timeout は 30 秒
+  - 出力: インスタンスごとに `== <名前> type= status= nesting= privileged= os= variant=` の行。動いているコンテナだけ、2 文字下げで `pkg <名前> <状態>`・`enabled`・`active`・`dockergroup <メンバー>`・`cloudinit <状態>` が続く。中が読めなければ `  read: 失敗…`
+  - 値は許した文字に制限し、中の出力はホワイトリストの `grep -E` で決まった形の行だけを通す。インスタンスごとに最大 30 行で、stderr は捨てる
+  - `incus config show` は、`environment.*` などの値（秘密を含みうる）が出るので使わず、必要な項目だけを `incus config get --expanded <名前> <キー>` で取る（キーは `security.nesting`・`security.privileged`・`image.os`・`image.variant`）
+  - 特権コンテナ（`security.privileged` が true）では `incus exec` しない（`==` の行と skip の行だけ出す）。中の root は、スクリプトが呼ぶコマンドを差し替えられるため
+  - 中の出力は、インスタンスの中の root が偽れるので、自己申告として扱う（ホストの状態の確認としては使わない）
+  - ad-hoc の実行結果は changed と出るが、見た目だけで、書き込みはしない。`script` の一時ファイルは、ラズパイの `~/.ansible/tmp` に送られ、終わると消える（check モードではない通常の ad-hoc 実行）
 - **前提**: `admin_user` の sudo がパスワード必須であること。Raspberry Pi OS の既定で NOPASSWD（`/etc/sudoers.d/010_pi-nopasswd` など）になっている場合は、プレイブックの `base` が外す（外せない構成なら中止する。詳しくは「sudo をパスワード必須にする」）。確かめ方は、ラズパイで `sudo -k; sudo -n true` が失敗すれば、パスワード必須
 - **worktree**: ラッパーは、worktree の有無にかかわらず常にメインのチェックアウトの `inventory.yml`（隣の `group_vars/all.yml` も一緒に読まれる）だけを使う（worktree 側を優先しない）。`inventory.yml`・`group_vars/all.yml`・`group_vars/all.yaml`・`group_vars/all.json`・`group_vars/all`（拡張子なし）・`group_vars/all/`・`host_vars/` は、エージェントの Read・Edit・Write を deny している（`group_vars/all.example.yml` は対象外）。グループ名のファイル（`group_vars/<グループ名>.yml`）や play・ロールの vars にも接続変数を書かない（④ のレビューで見る）
 - **変更を人の手に限る**: `scripts/pi-check.sh`・`scripts/pi-status.sh`・`scripts/lib/`・`scripts/keychain-become-pass.sh`・`ansible.cfg` は、エージェント（`implementer` を含む）が Edit・Write しない（deny）。変更はユーザーが手で行う。ラッパーや `ansible.cfg` を書き換えられると、固定した `--check` やパスワードの取り出し口の絞り込みが外れるため
